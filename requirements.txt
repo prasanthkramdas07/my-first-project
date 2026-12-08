@@ -1,0 +1,11 @@
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9
+pydantic>=2.5
+opencv-python-headless>=4.9
+numpy>=1.26
+httpx>=0.27
+pika>=1.3
+# Client major version must match your Elasticsearch server (8.x here; use >=9,<10 for Elasticsearch 9)
+elasticsearch>=8.12,<9
+tzdata>=2024.1

@@ -1,0 +1,87 @@
+# Video Analytics Demo
+#
+#   docker compose up -d                           # app + RabbitMQ + Elasticsearch (uses your AI server from .env)
+#   docker compose --profile mock up -d            # + mock Qwen server (no GPU needed)
+#   docker compose --profile kibana up -d          # + Kibana on :5601
+#   docker compose --profile workers up -d --scale worker=3   # + standalone inference workers
+#
+# GUI: http://localhost:8080   RabbitMQ UI: http://localhost:15672   Elasticsearch: http://localhost:9200
+
+services:
+  app:
+    build: .
+    image: video-analytics-demo:latest
+    env_file: .env
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-va}:${RABBITMQ_PASS:-va-secret}@rabbitmq:5672/%2F
+      ES_URL: http://elasticsearch:9200
+    ports: ["8080:8080"]
+    volumes:
+      - ./data:/app/data              # config DB, uploaded videos, snapshots
+    # devices: ["/dev/video0:/dev/video0"]   # uncomment to use a USB webcam
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      elasticsearch: { condition: service_healthy }
+    restart: unless-stopped
+
+  worker:
+    profiles: ["workers"]
+    build: .
+    image: video-analytics-demo:latest
+    command: ["python", "-m", "app.worker"]
+    env_file: .env
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-va}:${RABBITMQ_PASS:-va-secret}@rabbitmq:5672/%2F
+      ES_URL: http://elasticsearch:9200
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      elasticsearch: { condition: service_healthy }
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-va}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-va-secret}
+    ports: ["5672:5672", "15672:15672"]
+    volumes: [rabbitmq-data:/var/lib/rabbitmq]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    restart: unless-stopped
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"      # demo only - enable security for production
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    ports: ["9200:9200"]
+    volumes: [es-data:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+    restart: unless-stopped
+
+  kibana:
+    profiles: ["kibana"]
+    image: docker.elastic.co/kibana/kibana:8.15.3
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+    ports: ["5601:5601"]
+    depends_on: [elasticsearch]
+
+  mock-ai:
+    profiles: ["mock"]
+    build: .
+    image: video-analytics-demo:latest
+    command: ["python", "tools/mock_ai_server.py"]
+    ports: ["8000:8000"]
+
+volumes:
+  rabbitmq-data:
+  es-data:

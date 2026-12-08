@@ -1,0 +1,14 @@
+# runtime data (config DB, uploaded videos, snapshots, demo events)
+data/
+# secrets / local settings
+.env
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+# editors / OS
+.vscode/
+.idea/
+.DS_Store

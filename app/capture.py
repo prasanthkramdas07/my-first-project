@@ -1,0 +1,160 @@
+"""CPU-based snapshot capture. One background thread per camera.
+
+* file   - a video file is "played" in real time: every interval the worker seeks
+           forward by the interval and grabs that frame; loops at the end.
+* rtsp / http / webcam - live sources are read continuously (so the buffer never
+           goes stale) and the latest frame is kept every interval.
+
+Each snapshot is resized, JPEG-encoded, saved to disk and handed to a callback
+(the inference queue). Broken streams are reopened with exponential back-off.
+"""
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Callable
+
+import cv2
+
+from .config import settings
+
+log = logging.getLogger("capture")
+
+# Prefer TCP for RTSP (far fewer corrupted frames than UDP over Wi-Fi / VPN)
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+
+
+class Snapshot(dict):
+    """camera, jpeg (bytes), path, rel_path, timestamp, video_position_sec"""
+
+
+class CameraWorker(threading.Thread):
+    def __init__(self, cam: dict, on_snapshot: Callable[[Snapshot], None]):
+        super().__init__(daemon=True, name=f"cam-{cam['id']}")
+        self.cam = cam
+        self.on_snapshot = on_snapshot
+        self._stop_event = threading.Event()
+        self.status = {
+            "state": "starting",
+            "snapshots": 0,
+            "last_snapshot_at": None,
+            "last_snapshot_url": None,
+            "last_error": None,
+            "resolution": None,
+        }
+
+    # ------------------------------------------------------------------ control
+    def stop(self):
+        self._stop_event.set()
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop_event.is_set()
+
+    # ------------------------------------------------------------------ main loop
+    def run(self):
+        backoff = 2.0
+        while not self.stopped:
+            cap = None
+            try:
+                cap = self._open()
+                self.status.update(state="running", last_error=None)
+                backoff = 2.0
+                if self.cam["source_type"] == "file":
+                    self._run_file(cap)
+                else:
+                    self._run_live(cap)
+            except Exception as exc:  # keep the worker alive, retry later
+                log.warning("camera %s (%s): %s", self.cam["name"], self.cam["id"], exc)
+                self.status.update(state="error", last_error=str(exc))
+            finally:
+                if cap is not None:
+                    cap.release()
+            if not self.stopped:
+                self._stop_event.wait(backoff)
+                backoff = min(backoff * 2, 60.0)
+        self.status["state"] = "stopped"
+
+    def _open(self) -> cv2.VideoCapture:
+        src, kind = self.cam["source"].strip(), self.cam["source_type"]
+        if kind == "webcam":
+            cap = cv2.VideoCapture(int(src) if src.isdigit() else src)
+        elif kind == "file":
+            if not os.path.isfile(src):
+                raise RuntimeError(f"Video file not found: {src}")
+            cap = cv2.VideoCapture(src)
+        else:  # rtsp / http(s) streams
+            cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open source: {src}")
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+        return cap
+
+    def _run_file(self, cap: cv2.VideoCapture):
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        duration_ms = frames / fps * 1000 if frames > 0 else 0
+        pos_ms = 0.0
+        while not self.stopped:
+            interval = float(self.cam["interval_sec"])
+            if duration_ms and pos_ms >= duration_ms:
+                pos_ms = 0.0  # loop the video
+            cap.set(cv2.CAP_PROP_POS_MSEC, pos_ms)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if pos_ms == 0.0:
+                    raise RuntimeError("Could not read frames from the video file")
+                pos_ms = 0.0
+                continue
+            self._emit(frame, video_position_sec=round(pos_ms / 1000, 2))
+            pos_ms += interval * 1000
+            self._stop_event.wait(interval)
+
+    def _run_live(self, cap: cv2.VideoCapture):
+        next_at = time.monotonic()  # first snapshot immediately
+        failures = 0
+        while not self.stopped:
+            if not cap.grab():  # grab() paces the loop at the stream's frame rate
+                failures += 1
+                if failures > 50:
+                    raise RuntimeError("Stream stopped delivering frames")
+                time.sleep(0.1)
+                continue
+            failures = 0
+            now = time.monotonic()
+            if now >= next_at:
+                ok, frame = cap.retrieve()
+                if ok and frame is not None:
+                    self._emit(frame)
+                    next_at = now + float(self.cam["interval_sec"])
+
+    # ------------------------------------------------------------------ helpers
+    def _emit(self, frame, video_position_sec: float | None = None):
+        h, w = frame.shape[:2]
+        self.status["resolution"] = f"{w}x{h}"
+        if w > settings.MAX_IMAGE_WIDTH:
+            scale = settings.MAX_IMAGE_WIDTH / w
+            frame = cv2.resize(frame, (settings.MAX_IMAGE_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, settings.JPEG_QUALITY])
+        if not ok:
+            raise RuntimeError("JPEG encoding failed")
+        jpeg = buf.tobytes()
+
+        now = datetime.now(timezone.utc)
+        day_dir = settings.snapshots_dir / self.cam["id"] / now.strftime("%Y%m%d")
+        day_dir.mkdir(parents=True, exist_ok=True)
+        path = day_dir / f"{now.strftime('%H%M%S_%f')}.jpg"
+        path.write_bytes(jpeg)
+        rel = path.relative_to(settings.snapshots_dir).as_posix()
+
+        self.status["snapshots"] += 1
+        self.status["last_snapshot_at"] = now.isoformat()
+        self.status["last_snapshot_url"] = f"/snapshots/{rel}"
+        self.on_snapshot(Snapshot(
+            camera=dict(self.cam), jpeg=jpeg, path=str(path), rel_path=rel,
+            timestamp=now.isoformat(), video_position_sec=video_position_sec,
+        ))
