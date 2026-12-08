@@ -149,3 +149,12 @@ def test_kpis_parsing():
     assert k["timeline"][0]["avg_vehicles"] == 0
     hist = s._es.last_search["aggs"]["ok"]["aggs"]["timeline"]["date_histogram"]
     assert hist["fixed_interval"] == "3600s" and hist["min_doc_count"] == 0
+
+
+def test_multi_value_filters():
+    f = ElasticStore._filters({"camera_id": ["c1", "c2"], "status": "open", "event_type": "intrusion,fire_smoke",
+                               "min_people": 3})
+    assert {"terms": {"camera_id": ["c1", "c2"]}} in f
+    assert {"term": {"status": "open"}} in f
+    assert {"terms": {"event_types": ["intrusion", "fire_smoke"]}} in f
+    assert {"range": {"people_count": {"gte": 3}}} in f

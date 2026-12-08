@@ -19,12 +19,13 @@ CREATE TABLE IF NOT EXISTS cameras (
     lng          REAL NOT NULL,
     interval_sec REAL NOT NULL DEFAULT 10,
     prompt       TEXT,
+    group_name   TEXT,
     enabled      INTEGER NOT NULL DEFAULT 1,
     created_at   REAL NOT NULL
 )
 """
 
-FIELDS = ("name", "source_type", "source", "lat", "lng", "interval_sec", "prompt", "enabled")
+FIELDS = ("name", "source_type", "source", "lat", "lng", "interval_sec", "prompt", "group_name", "enabled")
 
 
 def _db() -> sqlite3.Connection:
@@ -34,6 +35,9 @@ def _db() -> sqlite3.Connection:
         _conn = sqlite3.connect(settings.DATA_DIR / "app.db", check_same_thread=False)
         _conn.row_factory = sqlite3.Row
         _conn.execute(SCHEMA)
+        cols = {r[1] for r in _conn.execute("PRAGMA table_info(cameras)")}
+        if "group_name" not in cols:  # upgrade databases created by earlier versions
+            _conn.execute("ALTER TABLE cameras ADD COLUMN group_name TEXT")
         _conn.commit()
     return _conn
 

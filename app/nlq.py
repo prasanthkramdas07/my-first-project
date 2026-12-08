@@ -25,7 +25,7 @@ PERIODS = ("today", "yesterday", "last_hour", "last_24h", "this_week", "last_wee
            "this_month", "last_month", "last_30_days", "all", "custom")
 GROUP_BY = ("event_type", "camera", "risk_level", "scene_type", "tag", "object", "status", "hour", "day")
 METRICS = ("events", "people", "vehicles")
-STATUSES = ("open", "acknowledged", "false_alarm")
+STATUSES = ("open", "acknowledged", "false_alarm", "ignored")
 
 EVENT_LABELS = {
     "normal": "Normal", "intrusion": "Intrusion", "fire_smoke": "Fire / smoke", "crowding": "Crowding",

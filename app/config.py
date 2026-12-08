@@ -57,6 +57,10 @@ class Settings:
     # Map (GUI). Point MAP_TILE_URL at a local tile server for fully offline sites.
     MAP_TILE_URL = os.getenv("MAP_TILE_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
     MAP_ATTRIBUTION = os.getenv("MAP_ATTRIBUTION", "&copy; OpenStreetMap contributors")
+    # Satellite layer (default view in Live). Empty = street map only.
+    MAP_SATELLITE_URL = os.getenv(
+        "MAP_SATELLITE_URL", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}")
+    MAP_SATELLITE_ATTRIBUTION = os.getenv("MAP_SATELLITE_ATTRIBUTION", "Tiles &copy; Esri")
     MAP_CENTER = os.getenv("MAP_CENTER", "25.2048,55.2708")  # default view: Dubai
     MAP_ZOOM = int(os.getenv("MAP_ZOOM", "11"))
 

@@ -33,21 +33,51 @@ async function api(path, opts = {}) {
 }
 
 const state = {
-  tab: "dashboard", cameras: [], alerts: [], charts: {}, map: null, markers: {}, pickMarker: null,
+  tab: "live", cameras: [], alerts: [], charts: {}, map: null, markers: {}, pickMarker: null,
   editing: null, seenAlerts: new Set(), alertsReady: false, sound: true, eventsMode: "all", fitted: false,
 };
 const STATE_COLORS = { running: "#2fbf71", error: "#ef5350", stopped: "#7a8592", starting: "#f0a030" };
 
-/* ================================================================ tabs */
+/* ================================================================ navigation (section > tab) */
+const ICON = {
+  bell: '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>',
+  cam: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="13" height="10" rx="1.5"/><path d="M16 11l5-3v8l-5-3"/></svg>',
+  spark: '<svg viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>',
+  list: '<svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>',
+  chart: '<svg viewBox="0 0 24 24"><path d="M3 4v16h18"/><path d="M7 16v-5M12 16V8M17 16v-8"/></svg>',
+};
+const NAV = {
+  live: { title: "LIVE", tabs: [["live", "Events", ICON.bell], ["cameras", "Cameras", ICON.cam]] },
+  investigation: { title: "INVESTIGATION", tabs: [["ask", "Ask AI", ICON.spark], ["search", "Search", ICON.search], ["events", "Event history", ICON.list]] },
+  reports: { title: "REPORTS", tabs: [["dashboard", "Dashboard", ICON.chart]] },
+};
+const TAB_SECTION = Object.fromEntries(Object.entries(NAV).flatMap(([sec, v]) => v.tabs.map(([t]) => [t, sec])));
+const lastTab = { live: "live", investigation: "ask", reports: "dashboard" };
+
 function showTab(tab) {
+  const sec = TAB_SECTION[tab] || "live";
   state.tab = tab;
-  $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  lastTab[sec] = tab;
+  $$("#topnav button").forEach((b) => b.classList.toggle("active", b.dataset.section === sec));
+  $("#section-title").textContent = NAV[sec].title;
+  $("#subtabs").innerHTML = NAV[sec].tabs.map(([t, label, icon]) =>
+    `<button data-tab="${t}" class="${t === tab ? "active" : ""}">${icon}${label}</button>`).join("");
   $$(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${tab}`));
-  if (tab === "cameras") setTimeout(() => state.map && state.map.invalidateSize(), 50);
+  if (tab === "cameras") setTimeout(() => {
+    if (!state.map) return;
+    state.map.invalidateSize();
+    if (!state.camsFitted && state.cameras.length) {  // fit once the map is visible (hidden maps measure 0x0)
+      state.camsFitted = true;
+      state.map.fitBounds(L.latLngBounds(state.cameras.map((c) => [c.lat, c.lng])).pad(0.3), { maxZoom: 16 });
+    }
+  }, 60);
+  if (tab === "live") setTimeout(() => { live.map && live.map.invalidateSize(); loadLive(); }, 50);
   if (tab === "dashboard") loadDashboard();
   if (tab === "events") loadEvents();
 }
-$$("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+$$("#topnav button").forEach((b) => b.addEventListener("click", () => showTab(lastTab[b.dataset.section])));
+$("#subtabs").addEventListener("click", (e) => { const b = e.target.closest("button[data-tab]"); if (b) showTab(b.dataset.tab); });
 
 /* ================================================================ health + alerts */
 async function loadHealth() {
@@ -82,14 +112,14 @@ async function loadAlerts() {
   const fresh = state.alerts.filter((a) => !state.seenAlerts.has(a.id));
   fresh.forEach((a) => state.seenAlerts.add(a.id));
   if (state.alertsReady && fresh.length) {
-    if (fresh.length > 3) toast(`${fresh.length} new alerts`, "Open the alerts list to review them.", () => { setEventsMode("open"); showTab("events"); });
+    if (fresh.length > 3) toast(`${fresh.length} new alerts`, "Open Live › Events to review them.", () => goLiveNew());
     else fresh.forEach((a) => toast(`${a.risk_level === "high" ? "High risk" : "Alert"} · ${a.camera_name}`, a.summary || (a.anomalies || []).join(", "), () => openEvent(a.id)));
     if (state.sound) beep(fresh.some((a) => a.risk_level === "high"));
   }
   state.alertsReady = true;
   renderMarkers();
 }
-$("#alert-btn").addEventListener("click", () => { setEventsMode("open"); showTab("events"); });
+$("#alert-btn").addEventListener("click", () => goLiveNew());
 $("#sound-btn").addEventListener("click", () => {
   state.sound = !state.sound;
   $("#sound-btn").classList.toggle("off", !state.sound);
@@ -155,7 +185,7 @@ function renderCamList() {
     const st = c.status || {};
     const src = c.source_type === "file" ? c.source.split(/[\\/]/).pop() : c.source.replace(/\/\/[^@/]*@/, "//***@");
     return `<div class="cam ${state.editing === c.id ? "selected" : ""}" data-id="${esc(c.id)}">
-      <div class="name"><span class="dot ${esc(st.state || "stopped")}"></span>${esc(c.name)}</div>
+      <div class="name"><span class="dot ${esc(st.state || "stopped")}"></span>${esc(c.name)}${c.group_name ? `<span class="grp">${esc(c.group_name)}</span>` : ""}</div>
       <div class="meta">${TYPE_LABEL[c.source_type]} · every ${fmtNum(c.interval_sec)}s · ${esc(src)}<br>
         ${esc(st.state || "stopped")} · ${fmtNum(st.snapshots || 0)} snapshots · last ${ago(st.last_snapshot_at)}${st.resolution ? " · " + esc(st.resolution) : ""}</div>
       ${st.last_error ? `<div class="err">${esc(st.last_error)}</div>` : ""}
@@ -180,7 +210,7 @@ $("#cam-list").addEventListener("click", async (e) => {
     if (act === "edit") editCamera(cam);
     if (act === "start") await api(`/api/cameras/${id}/start`, { method: "POST" });
     if (act === "stop") await api(`/api/cameras/${id}/stop`, { method: "POST" });
-    if (act === "events") { $("#e-camera").value = id; setEventsMode("all"); showTab("events"); }
+    if (act === "events") { liveShowCamera(id); }
     if (act === "delete" && confirm(`Delete camera "${cam.name}"? Its past events stay in the database.`)) {
       await api(`/api/cameras/${id}`, { method: "DELETE" });
       if (state.editing === id) resetForm();
@@ -193,7 +223,11 @@ $("#cam-list").addEventListener("click", async (e) => {
 function initMap(cfg) {
   const m = (cfg && cfg.map) || { tile_url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution: "&copy; OpenStreetMap contributors", center: [25.2048, 55.2708], zoom: 11 };
   state.map = L.map("map", { zoomControl: true }).setView(m.center, m.zoom);
-  L.tileLayer(m.tile_url, { maxZoom: 19, attribution: m.attribution }).addTo(state.map);
+  const street = L.tileLayer(m.tile_url, { maxZoom: 19, attribution: m.attribution });
+  const layers = { Street: street };
+  if (m.satellite_url) layers.Satellite = L.tileLayer(m.satellite_url, { maxZoom: 19, attribution: m.satellite_attribution });
+  (layers.Satellite || street).addTo(state.map);
+  if (layers.Satellite) L.control.layers(layers, null, { position: "topright" }).addTo(state.map);
   state.map.on("click", (e) => setFormLocation(e.latlng.lat, e.latlng.lng));
 }
 
@@ -323,6 +357,7 @@ function editCamera(cam) {
   } else $("#f-source").value = cam.source;
   $("#f-interval").value = cam.interval_sec;
   $("#f-prompt").value = cam.prompt || "";
+  $("#f-group").value = cam.group_name || "";
   $("#f-enabled").checked = cam.enabled;
   setFormLocation(cam.lat, cam.lng);
   renderCamList();
@@ -357,7 +392,7 @@ $("#cam-form").addEventListener("submit", async (e) => {
   const interval = parseFloat($("#f-interval").value);
   if (!(interval >= 1)) return err("Snapshot interval must be at least 1 second.");
   const body = { name: $("#f-name").value.trim(), source_type: t, source, lat, lng, interval_sec: interval,
-    prompt: $("#f-prompt").value.trim() || null, enabled: $("#f-enabled").checked };
+    prompt: $("#f-prompt").value.trim() || null, group_name: $("#f-group").value.trim() || null, enabled: $("#f-enabled").checked };
   $("#f-submit").disabled = true;
   try {
     if (state.editing) {
@@ -369,6 +404,7 @@ $("#cam-form").addEventListener("submit", async (e) => {
     }
     resetForm();
     await loadCameras();
+    loadGroups();
   } catch (ex) { err(ex.message); }
   $("#f-submit").disabled = false;
 });
@@ -383,7 +419,14 @@ function countChips(ev) {
   return `<span class="chip">👤 ${fmtNum(ev.people_count)}</span><span class="chip">🚗 ${fmtNum(ev.vehicle_count)}</span>` +
     (ev.scene_type ? `<span class="chip">${esc(ev.scene_type)}</span>` : "");
 }
-const STATUS_LABEL = { open: "open alert", acknowledged: "acknowledged", false_alarm: "false alarm" };
+const STATUS_LABEL = { open: "New", acknowledged: "True", false_alarm: "False", ignored: "Ignored" };
+const STATUS_TOAST = { open: "Moved back to New", acknowledged: "Marked as True (real incident)", false_alarm: "Marked as False alarm", ignored: "Ignored" };
+function statusButtons(id, withNote) {
+  const note = withNote ? ", $('#ack-note').value" : "";
+  return `<button class="btn small primary" onclick="ackEvent('${esc(id)}','acknowledged'${note})">True</button>
+    <button class="btn small" onclick="ackEvent('${esc(id)}','false_alarm'${note})">False</button>
+    <button class="btn small" onclick="ackEvent('${esc(id)}','ignored'${note})">Ignore</button>`;
+}
 
 function eventCard(ev) {
   const cls = !ev.analysis_ok ? "failed" : ev.risk_level;
@@ -398,8 +441,7 @@ function eventCard(ev) {
         ${ev.score ? `<span class="chip">match ${Number(ev.score).toFixed(2)}</span>` : ""}</div>
       <div class="foot">
         <button class="btn small" onclick="openEvent('${esc(ev.id)}')">Details</button>
-        ${ev.status === "open" ? `<button class="btn small good" onclick="ackEvent('${esc(ev.id)}','acknowledged')">Acknowledge</button>
-          <button class="btn small" onclick="ackEvent('${esc(ev.id)}','false_alarm')">False alarm</button>` : ""}
+        ${ev.status === "open" ? statusButtons(ev.id, false) : ""}
       </div>
     </div></div>`;
 }
@@ -407,8 +449,9 @@ function eventCard(ev) {
 async function ackEvent(id, status, note) {
   try {
     await api(`/api/events/${id}/ack`, { method: "POST", body: JSON.stringify({ status, note: note || null }) });
-    toast(status === "false_alarm" ? "Marked as false alarm" : status === "open" ? "Re-opened" : "Acknowledged", "", null, "info");
+    toast(STATUS_TOAST[status] || "Updated", "", null, "info");
     loadAlerts();
+    if (state.tab === "live") loadLive();
     if (state.tab === "events") loadEvents();
     if (state.tab === "dashboard") loadDashboard();
     if (!$("#modal").hidden) openEvent(id);
@@ -438,12 +481,11 @@ async function openEvent(id) {
           <dt>Model</dt><dd>${esc(ev.model)} · ${fmtNum(ev.latency_ms)} ms</dd>
           <dt>Event ID</dt><dd class="small">${esc(ev.id)}</dd>
         </dl>
-        ${ev.analysis_ok && (ev.status === "open" || ev.status === "acknowledged" || ev.status === "false_alarm") ? `
+        ${ev.analysis_ok && ev.status && ev.status !== "none" ? `
           <textarea id="ack-note" rows="2" placeholder="Operator note (optional)"></textarea>
           <div class="row-between" style="justify-content:flex-start;gap:6px">
-            ${ev.status === "open" ? `<button class="btn primary small" onclick="ackEvent('${esc(ev.id)}','acknowledged', $('#ack-note').value)">Acknowledge</button>
-            <button class="btn small" onclick="ackEvent('${esc(ev.id)}','false_alarm', $('#ack-note').value)">False alarm</button>`
-              : `<button class="btn small" onclick="ackEvent('${esc(ev.id)}','open')">Re-open alert</button>`}
+            ${ev.status === "open" ? statusButtons(ev.id, true)
+              : `<button class="btn small" onclick="ackEvent('${esc(ev.id)}','open')">Move back to New</button>`}
           </div>` : ""}
         <details style="margin-top:10px"><summary class="muted small">Raw model response</summary><pre>${esc(ev.raw_response || ev.error || "")}</pre></details>
       </div>
@@ -557,8 +599,8 @@ async function loadDashboard() {
     kpiCard({ label: "Events analysed", value: fmtNum(t.events), sub: `${fmtNum(t.failed)} failed analyses`, onClick: "gotoEvents('all')" }),
     kpiCard({ label: "Anomalies detected", value: fmtNum(t.anomalies), sub: `${fmtNum(t.anomaly_rate, 1)}% of events`, cls: t.anomalies ? "warn" : "", onClick: "gotoEvents('anomaly')" }),
     kpiCard({ label: "High-risk events", value: fmtNum(t.high_risk), sub: "risk level = high", cls: t.high_risk ? "bad" : "", onClick: "gotoEvents('all','high')" }),
-    kpiCard({ label: "Open alerts", value: fmtNum(t.open_alerts), sub: `${fmtNum(t.acknowledged)} acknowledged · ${fmtNum(t.false_alarms)} false alarms`, cls: t.open_alerts ? "bad" : "good", onClick: "gotoEvents('open')" }),
-    kpiCard({ label: "Mean time to acknowledge", value: fmtDur(t.mtta_sec), sub: "from detection to operator action" }),
+    kpiCard({ label: "New alerts", value: fmtNum(t.open_alerts), sub: `${fmtNum(t.acknowledged)} true · ${fmtNum(t.false_alarms)} false · ${fmtNum(t.ignored)} ignored`, cls: t.open_alerts ? "bad" : "good", onClick: "goLiveNew()" }),
+    kpiCard({ label: "Operator response time", value: fmtDur(t.mtta_sec), sub: "average, detection to True / False / Ignore" }),
     kpiCard({ label: "Cameras online", value: `${fmtNum(cams.cameras_online)} / ${fmtNum(cams.cameras_total)}`, sub: `${fmtNum(cams.cameras_error)} with errors`, cls: cams.cameras_error ? "bad" : "good", onClick: "gotoCameras()" }),
     kpiCard({ label: "People per snapshot", value: fmtNum(t.avg_people, 1), sub: `peak ${fmtNum(t.peak_people)}` }),
     kpiCard({ label: "Vehicles per snapshot", value: fmtNum(t.avg_vehicles, 1), sub: `peak ${fmtNum(t.peak_vehicles)}` }),
@@ -610,7 +652,7 @@ async function loadDashboard() {
       ${a.snapshot_url ? `<img src="${esc(a.snapshot_url)}" alt="">` : ""}
       <div><div class="t"><b>${esc(a.camera_name)}</b> · <span class="muted">${ago(a.timestamp)}</span></div>
       <div class="t muted">${esc((a.anomalies || []).join(", ") || a.summary)}</div></div></div>`).join("")
-    : '<div class="empty">No open alerts 🎉</div>';
+    : '<div class="empty">No new alerts</div>';
   $("#d-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
 }
 
@@ -742,19 +784,328 @@ function drawAskChart(sel, c, r) {
 }
 window.askQuestion = askQuestion;
 
+
+/* ================================================================ LIVE · events panel + satellite map */
+const TIME_OPTS = [["30m", "30 Mins"], ["1h", "1 Hour"], ["6h", "6 Hours"], ["24h", "24 Hours"], ["7d", "7 Days"], ["30d", "30 Days"]];
+const RISK_BARS = { low: 1, medium: 2, high: 3 };
+const ICON2 = {
+  person: '<svg viewBox="0 0 24 24"><circle cx="12" cy="7.5" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>',
+  car: '<svg viewBox="0 0 24 24"><path d="M4 16v-4l2-5h12l2 5v4z"/><circle cx="7.5" cy="16.5" r="1.8"/><circle cx="16.5" cy="16.5" r="1.8"/></svg>',
+  alarm: '<svg viewBox="0 0 24 24"><path d="M7 18v-5a5 5 0 0 1 10 0v5"/><path d="M5 18h14M12 4v2M5.5 7.5l1.4 1.4M18.5 7.5l-1.4 1.4"/></svg>',
+};
+const live = {
+  map: null, base: {}, onSat: true, markers: {}, statuses: new Set(["open"]), cams: new Set(), types: new Set(),
+  groups: new Set(), groupList: [], range: "30m", adv: { risk: "", minPeople: "", text: "", normal: false },
+  events: [], counts: {}, selected: new Set(), focus: null, fitted: false, busy: false,
+};
+
+function initLiveMap(cfg) {
+  const m = (cfg && cfg.map) || { tile_url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution: "&copy; OpenStreetMap contributors", center: [25.2048, 55.2708], zoom: 11 };
+  live.map = L.map("live-map", { zoomControl: false, worldCopyJump: true }).setView(m.center, m.zoom);
+  live.base.street = L.tileLayer(m.tile_url, { maxZoom: 19, attribution: m.attribution });
+  if (m.satellite_url) live.base.sat = L.tileLayer(m.satellite_url, { maxZoom: 19, attribution: m.satellite_attribution });
+  live.onSat = !!live.base.sat;
+  (live.base.sat || live.base.street).addTo(live.map);
+}
+$("#lm-layers").addEventListener("click", () => {
+  if (!live.base.sat) return;
+  live.map.removeLayer(live.onSat ? live.base.sat : live.base.street);
+  live.onSat = !live.onSat;
+  (live.onSat ? live.base.sat : live.base.street).addTo(live.map);
+  $("#lm-layers").title = live.onSat ? "Switch to street map" : "Switch to satellite";
+});
+$("#lm-in").addEventListener("click", () => live.map.zoomIn());
+$("#lm-out").addEventListener("click", () => live.map.zoomOut());
+$("#lm-fit").addEventListener("click", () => fitLiveCameras(true));
+function fitLiveCameras(force) {
+  if (!live.map || !state.cameras.length || (live.fitted && !force)) return;
+  live.fitted = true;
+  live.map.fitBounds(L.latLngBounds(state.cameras.map((c) => [c.lat, c.lng])).pad(0.4), { maxZoom: 16 });
+}
+
+/* ---------- filters */
+function liveParams(withStatus = true) {
+  const p = new URLSearchParams({ range: live.range, include_failed: "false" });
+  if (live.cams.size) p.set("camera_id", [...live.cams].join(","));
+  if (live.types.size) p.set("event_type", [...live.types].join(","));
+  if (live.groups.size) p.set("group", [...live.groups].join(","));
+  if (live.adv.risk) p.set("risk_level", live.adv.risk);
+  if (live.adv.minPeople) p.set("min_people", live.adv.minPeople);
+  if (live.adv.text) p.set("q", live.adv.text);
+  if (withStatus) {
+    if (live.statuses.size) p.set("status", [...live.statuses].join(","));
+    else if (!live.adv.normal) p.set("status", "alerts");
+  }
+  return p;
+}
+
+function closeDropdowns(except) { $$(".dd.open").forEach((d) => { if (d !== except) d.classList.remove("open"); }); }
+document.addEventListener("click", (e) => { if (!e.target.closest(".dd")) closeDropdowns(); });
+$$(".dd > .dd-btn").forEach((btn) => btn.addEventListener("click", (e) => {
+  const dd = btn.parentElement;
+  closeDropdowns(dd);
+  if (!dd.classList.contains("open")) buildMenu(dd.id);
+  dd.classList.toggle("open");
+  e.stopPropagation();
+}));
+
+function multiMenu(options, set) {
+  return options.map(([v, label]) => `<label><input type="checkbox" value="${esc(v)}" ${set.has(v) ? "checked" : ""}> ${esc(label)}</label>`).join("")
+    + '<div class="dd-actions"><button type="button" data-act="all">Select all</button><button type="button" data-act="clear">Clear</button></div>';
+}
+const MULTI = {
+  "dd-cameras": () => [state.cameras.map((c) => [c.id, c.name]), live.cams],
+  "dd-titles": () => [Object.entries(TYPE_LABELS).filter(([k]) => k !== "normal"), live.types],
+  "dd-groups": () => [live.groupList.map((g) => [g, g]), live.groups],
+};
+function buildMenu(id) {
+  const menu = $(`#${id} .dd-menu`);
+  if (MULTI[id]) {
+    const [opts, set] = MULTI[id]();
+    menu.innerHTML = opts.length ? multiMenu(opts, set) : '<div class="muted small" style="padding:8px">Nothing to choose yet</div>';
+  } else if (id === "dd-time") {
+    menu.innerHTML = TIME_OPTS.map(([v, l]) => `<button type="button" class="opt ${v === live.range ? "sel" : ""}" data-v="${v}">${l}</button>`).join("");
+  } else if (id === "dd-adv") {
+    const a = live.adv;
+    menu.innerHTML = `<div class="adv">
+      <label>Risk level<select id="adv-risk"><option value="">Any</option>${["high", "medium", "low"].map((r) => `<option value="${r}" ${a.risk === r ? "selected" : ""}>${r[0].toUpperCase() + r.slice(1)}</option>`).join("")}</select></label>
+      <label>At least this many people<input id="adv-people" type="number" min="0" value="${esc(a.minPeople)}"></label>
+      <label>Description contains<input id="adv-text" placeholder="e.g. red car, backpack" value="${esc(a.text)}"></label>
+      <label class="check"><input type="checkbox" id="adv-normal" ${a.normal ? "checked" : ""}> Include normal snapshots (no alert)</label>
+      <div class="row-between"><button type="button" class="btn small ghost" id="adv-reset">Reset</button><button type="button" class="btn small primary" id="adv-apply">Apply</button></div></div>`;
+  }
+}
+$$(".dd-menu").forEach((menu) => menu.addEventListener("click", (e) => e.stopPropagation()));
+$$(".dd-menu").forEach((menu) => menu.addEventListener("change", (e) => {
+  const id = menu.parentElement.id;
+  if (!MULTI[id] || e.target.type !== "checkbox") return;
+  const set = MULTI[id]()[1];
+  e.target.checked ? set.add(e.target.value) : set.delete(e.target.value);
+  liveFiltersChanged();
+}));
+$$(".dd-menu").forEach((menu) => menu.addEventListener("click", (e) => {
+  const id = menu.parentElement.id;
+  const act = e.target.closest("[data-act]");
+  if (act && MULTI[id]) {
+    const [opts, set] = MULTI[id]();
+    set.clear();
+    if (act.dataset.act === "all") opts.forEach(([v]) => set.add(v));
+    buildMenu(id);
+    liveFiltersChanged();
+  }
+  const opt = e.target.closest(".opt[data-v]");
+  if (opt && id === "dd-time") { live.range = opt.dataset.v; closeDropdowns(); liveFiltersChanged(); }
+  if (id === "dd-adv" && e.target.id === "adv-apply") {
+    live.adv = { risk: $("#adv-risk").value, minPeople: $("#adv-people").value, text: $("#adv-text").value.trim(), normal: $("#adv-normal").checked };
+    closeDropdowns(); liveFiltersChanged();
+  }
+  if (id === "dd-adv" && e.target.id === "adv-reset") {
+    live.adv = { risk: "", minPeople: "", text: "", normal: false };
+    buildMenu(id); liveFiltersChanged();
+  }
+}));
+
+function updateFilterLabels() {
+  [["dd-cameras", live.cams], ["dd-titles", live.types], ["dd-groups", live.groups]].forEach(([id, set]) => {
+    const dd = $(`#${id}`);
+    dd.querySelector("b").textContent = set.size ? `${dd.dataset.label} (${set.size})` : dd.dataset.label;
+    dd.classList.toggle("on", set.size > 0);
+  });
+  $("#dd-time b").textContent = TIME_OPTS.find(([v]) => v === live.range)[1];
+  const advOn = Object.values(live.adv).some(Boolean);
+  $("#dd-adv").classList.toggle("on", advOn);
+  $("#dd-adv b").textContent = advOn ? "Advanced Filters •" : "Advanced Filters";
+}
+function liveFiltersChanged() {
+  live.selected.clear();
+  updateFilterLabels();
+  loadLive();
+}
+
+$$("#lv-status button").forEach((b) => b.addEventListener("click", () => {
+  const st = b.dataset.st;
+  live.statuses.has(st) ? live.statuses.delete(st) : live.statuses.add(st);
+  b.classList.toggle("active", live.statuses.has(st));
+  liveFiltersChanged();
+}));
+function setLiveStatuses(list) {
+  live.statuses = new Set(list);
+  $$("#lv-status button").forEach((b) => b.classList.toggle("active", live.statuses.has(b.dataset.st)));
+}
+function goLiveNew() { setLiveStatuses(["open"]); live.selected.clear(); updateFilterLabels(); showTab("live"); }
+function liveShowCamera(id) { live.cams = new Set([id]); setLiveStatuses([]); live.adv.normal = true; updateFilterLabels(); showTab("live"); }
+window.goLiveNew = goLiveNew;
+window.liveShowCamera = liveShowCamera;
+
+/* ---------- data + rendering */
+async function loadLive() {
+  if (!live.map || live.busy) return;
+  live.busy = true;
+  try {
+    const p = liveParams();
+    p.set("limit", "200");
+    const [evs, counts] = await Promise.all([api(`/api/events?${p}`), api(`/api/events/status-counts?${liveParams(false)}`)]);
+    live.events = evs;
+    live.counts = counts;
+    const ids = new Set(evs.map((e) => e.id));
+    live.selected.forEach((id) => { if (!ids.has(id)) live.selected.delete(id); });
+    renderLiveStatus();
+    renderLiveList();
+    renderLiveMarkers();
+  } catch (e) {
+    $("#lv-list").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+  live.busy = false;
+}
+
+function renderLiveStatus() {
+  $$("#lv-status button").forEach((b) => {
+    const n = live.counts[b.dataset.st] || 0;
+    b.querySelector("span").textContent = b.dataset.st === "open" || n ? `(${n})` : "";
+  });
+  const n = live.events.length;
+  $("#lv-count").textContent = `${n >= 200 ? "200+" : n} Event${n === 1 ? "" : "s"}`;
+}
+
+function evTitle(ev) {
+  const t = (ev.event_types || []).filter((x) => x !== "normal").map((x) => TYPE_LABELS[x] || x);
+  return t.length ? t.join(", ") : ev.scene_type ? ev.scene_type.replace(/^./, (c) => c.toUpperCase()) : "Normal activity";
+}
+function evTime(ts) {
+  const d = new Date(ts);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })} ${time}`;
+}
+
+function renderLiveList() {
+  const list = $("#lv-list");
+  const top = list.scrollTop;
+  if (!live.events.length) {
+    list.innerHTML = `<div class="empty">No events in the last ${esc(TIME_OPTS.find(([v]) => v === live.range)[1].toLowerCase())} for these filters.</div>`;
+  } else {
+    list.innerHTML = live.events.map((ev) => {
+      const st = ev.status && ev.status !== "none" ? `<span class="st-badge ${esc(ev.status)}">${STATUS_LABEL[ev.status]}</span>` : "";
+      return `<div class="lv-ev ${live.focus === ev.id ? "selected" : ""}" data-id="${esc(ev.id)}">
+        <div class="thumb">${ev.snapshot_url ? `<img loading="lazy" src="${esc(ev.snapshot_url)}" alt="">` : ""}
+          <input type="checkbox" class="cb" ${live.selected.has(ev.id) ? "checked" : ""} title="Select"></div>
+        <div class="info">
+          <div class="time">${esc(evTime(ev.timestamp))}</div>
+          <div class="title" title="${esc(ev.summary || "")}">${esc(evTitle(ev))}</div>
+          <div class="line">${ICON.cam}${esc(ev.camera_name)}</div>
+          <div class="line">${ICON2.person}${fmtNum(ev.people_count)} &nbsp; ${ICON2.car}${fmtNum(ev.vehicle_count)}</div>
+          <div class="line">${ICON2.alarm}<div class="bars r${RISK_BARS[ev.risk_level] || 1}" title="${esc(ev.risk_level)} risk"><span></span><span></span><span></span></div></div>
+        </div>${st}</div>`;
+    }).join("");
+  }
+  list.scrollTop = top;
+  updateBulk();
+}
+
+function updateBulk() {
+  const n = live.selected.size;
+  $("#lv-list").classList.toggle("selecting", n > 0);
+  $("#lv-bulk").hidden = n === 0;
+  $("#lv-selcount").textContent = `${n} selected`;
+}
+$("#lv-list").addEventListener("click", (e) => {
+  const card = e.target.closest(".lv-ev");
+  if (!card) return;
+  const id = card.dataset.id;
+  if (e.target.classList.contains("cb")) {
+    e.target.checked ? live.selected.add(id) : live.selected.delete(id);
+    updateBulk();
+    return;
+  }
+  focusLiveEvent(id);
+});
+$("#lv-list").addEventListener("dblclick", (e) => { const card = e.target.closest(".lv-ev"); if (card) openEvent(card.dataset.id); });
+$("#lv-all").addEventListener("click", () => { live.events.forEach((ev) => live.selected.add(ev.id)); renderLiveList(); });
+$("#lv-none").addEventListener("click", () => { live.selected.clear(); renderLiveList(); });
+$$("#lv-bulk button[data-bulk]").forEach((b) => b.addEventListener("click", async () => {
+  const ids = [...live.selected];
+  try {
+    const r = await api("/api/events/bulk-ack", { method: "POST", body: JSON.stringify({ ids, status: b.dataset.bulk }) });
+    toast(`${r.updated} event${r.updated === 1 ? "" : "s"} marked ${STATUS_LABEL[b.dataset.bulk]}`, "", null, "info");
+    live.selected.clear();
+    loadLive();
+    loadAlerts();
+  } catch (e) { toast("Could not update events", e.message, null, "info"); }
+}));
+
+function focusLiveEvent(id) {
+  const ev = live.events.find((e) => e.id === id);
+  if (!ev) return;
+  live.focus = id;
+  $$("#lv-list .lv-ev").forEach((c) => c.classList.toggle("selected", c.dataset.id === id));
+  const ll = ev.location ? [ev.location.lat, ev.location.lon] : null;
+  if (!ll) return openEvent(id);
+  live.map.flyTo(ll, Math.max(live.map.getZoom(), 17), { duration: 0.8 });
+  const html = `<div class="popup"><b>${esc(evTitle(ev))}</b> <span class="muted small">${esc(evTime(ev.timestamp))} · ${esc(ev.camera_name)}</span>
+    ${ev.snapshot_url ? `<img src="${esc(ev.snapshot_url)}" alt="">` : ""}
+    <div class="sum">${esc(ev.summary || "")}</div>
+    <div class="chips" style="margin-top:6px">${riskChip(ev)}${countChips(ev)}${STATUS_LABEL[ev.status] ? `<span class="chip st-${esc(ev.status)}">${STATUS_LABEL[ev.status]}</span>` : ""}</div>
+    <div class="acts">${ev.status === "open" ? statusButtons(ev.id, false) : ""}<button class="btn small ghost" onclick="openEvent('${esc(ev.id)}')">Details</button></div></div>`;
+  L.popup({ maxWidth: 340, offset: [0, -10], autoPanPadding: [40, 40] }).setLatLng(ll).setContent(html).openOn(live.map);
+}
+
+function livePin(cam, count, alert, focus) {
+  const color = STATE_COLORS[cam.status?.state] || STATE_COLORS.stopped;
+  return L.divIcon({ className: "", iconSize: [24, 24], iconAnchor: [12, 12],
+    html: `<div class="cam-pin ${alert ? "alert" : ""} ${focus ? "focus" : ""}" style="background:${color}" title="${esc(cam.name)}">${count ? `<span class="cnt">${count > 99 ? "99+" : count}</span>` : ""}</div>` });
+}
+function renderLiveMarkers() {
+  if (!live.map) return;
+  const per = {};
+  live.events.forEach((e) => { per[e.camera_id] = per[e.camera_id] || { n: 0, open: 0 }; per[e.camera_id].n++; if (e.status === "open") per[e.camera_id].open++; });
+  const focusCam = live.events.find((e) => e.id === live.focus)?.camera_id;
+  const ids = new Set(state.cameras.map((c) => c.id));
+  Object.keys(live.markers).forEach((id) => { if (!ids.has(id)) { live.markers[id].remove(); delete live.markers[id]; } });
+  state.cameras.forEach((cam) => {
+    const info = per[cam.id] || { n: 0, open: 0 };
+    let m = live.markers[cam.id];
+    if (!m) {
+      m = L.marker([cam.lat, cam.lng]).addTo(live.map);
+      m.on("click", () => {
+        const latest = live.events.find((e) => e.camera_id === cam.id);
+        if (latest) focusLiveEvent(latest.id);
+        else L.popup({ offset: [0, -10] }).setLatLng(m.getLatLng()).setContent(`<div class="popup"><b>${esc(cam.name)}</b><div class="sum muted">No events for these filters.</div>
+          <div class="acts"><button class="btn small" onclick="liveShowCamera('${esc(cam.id)}')">Show all snapshots</button></div></div>`).openOn(live.map);
+      });
+      live.markers[cam.id] = m;
+    } else {
+      const p = m.getLatLng();
+      if (p.lat !== cam.lat || p.lng !== cam.lng) m.setLatLng([cam.lat, cam.lng]);
+    }
+    const sig = `${cam.status?.state}|${info.n}|${info.open > 0}|${focusCam === cam.id}`;
+    if (m._sig !== sig) { m._sig = sig; m.setIcon(livePin(cam, info.n, info.open > 0, focusCam === cam.id)); }
+  });
+  fitLiveCameras(false);
+}
+
+async function loadGroups() {
+  live.groupList = await api("/api/camera-groups").catch(() => []);
+  $("#group-list").innerHTML = live.groupList.filter((g) => g !== "Ungrouped").map((g) => `<option value="${esc(g)}">`).join("");
+}
+
 /* ================================================================ boot + polling */
+showTab("live");
+updateFilterLabels();
 api("/api/config").catch(() => null).then((cfg) => {
   initMap(cfg);
-  if (cfg) $(".brand .muted").textContent = "· " + cfg.ai_model.split("/").pop();
+  initLiveMap(cfg);
+  if (cfg) $(".brand span").title = "AI model: " + cfg.ai_model;
   renderMarkers();
+  loadCameras().then(() => { renderSuggestions(); renderLiveMarkers(); loadLive(); });
 });
 onTypeChange();
 loadVideos();
 loadHealth();
-loadCameras().then(renderSuggestions);
-loadAlerts().then(loadDashboard);
+loadGroups();
+loadAlerts();
 setInterval(loadHealth, 10000);
 setInterval(loadCameras, 4000);
 setInterval(loadAlerts, 4000);
 setInterval(() => { if (state.tab === "dashboard") loadDashboard(); }, 10000);
+setInterval(() => { if (state.tab === "live") loadLive(); }, 4000);
+setInterval(loadGroups, 30000);
 setInterval(() => { if (state.tab === "events" && $("#e-live").checked) loadEvents(); }, 3000);

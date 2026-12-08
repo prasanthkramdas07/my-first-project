@@ -18,7 +18,7 @@ from . import assistant, db, embeddings, inference
 from .config import settings
 from .manager import manager
 from .models import CameraIn, CameraUpdate
-from .store import RANGES, range_bounds, store
+from .store import ALERT_STATUSES, RANGES, range_bounds, store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("pika").setLevel(logging.CRITICAL)
@@ -50,6 +50,7 @@ def index():
 def gui_config():
     lat, lng = (float(x) for x in settings.MAP_CENTER.split(","))
     return {"map": {"tile_url": settings.MAP_TILE_URL, "attribution": settings.MAP_ATTRIBUTION,
+                    "satellite_url": settings.MAP_SATELLITE_URL, "satellite_attribution": settings.MAP_SATELLITE_ATTRIBUTION,
                     "center": [lat, lng], "zoom": settings.MAP_ZOOM},
             "ai_model": settings.AI_MODEL, "min_interval_sec": settings.MIN_INTERVAL_SEC}
 
@@ -156,6 +157,11 @@ async def upload_video(file: UploadFile = File(...)):
     return {"path": str(dest), "name": dest.name, "size": dest.stat().st_size}
 
 
+@app.get("/api/camera-groups")
+def camera_groups():
+    return sorted({c.get("group_name") or "Ungrouped" for c in db.list_cameras()})
+
+
 @app.get("/api/videos")
 def list_videos():
     if not settings.videos_dir.exists():
@@ -165,9 +171,22 @@ def list_videos():
 
 
 # ============================================================================ events
-def _filters(camera_id, risk_level, anomaly_only, status, range_key=None, since=None, include_failed=False) -> dict:
-    f = {"camera_id": camera_id or None, "risk_level": risk_level or None, "anomaly_only": anomaly_only,
-         "status": status or None, "include_failed": include_failed}
+def _filters(camera_id, risk_level, anomaly_only, status, range_key=None, since=None, include_failed=False,
+             event_type=None, group=None, min_people=None) -> dict:
+    """camera_id, risk_level, status, event_type and group accept comma-separated lists.
+    status=alerts means every alert status (open, acknowledged, false_alarm, ignored)."""
+    cams = [c for c in (camera_id or "").split(",") if c]
+    groups = [g for g in (group or "").split(",") if g]
+    if groups:
+        in_group = [c["id"] for c in db.list_cameras() if (c.get("group_name") or "Ungrouped") in groups]
+        cams = [c for c in cams if c in in_group] if cams else in_group
+        cams = cams or ["__none__"]
+    statuses = [x for x in (status or "").split(",") if x]
+    if "alerts" in statuses:
+        statuses = [x for x in statuses if x != "alerts"] + ALERT_STATUSES
+    f = {"camera_id": cams or None, "risk_level": risk_level or None, "anomaly_only": anomaly_only,
+         "status": statuses or None, "include_failed": include_failed, "event_type": event_type or None,
+         "min_people": min_people or None}
     if range_key and range_key in RANGES:
         f["since"] = range_bounds(range_key)[0].isoformat()
     if since:
@@ -185,14 +204,26 @@ def _store_call(fn, *a, **kw):
 @app.get("/api/events")
 def list_events(limit: int = Query(30, ge=1, le=500), camera_id: str | None = None, risk_level: str | None = None,
                 anomaly_only: bool = False, status: str | None = None, range: str | None = None,
-                since: str | None = None, include_failed: bool = True):
-    f = _filters(camera_id, risk_level, anomaly_only, status, range, since, include_failed)
+                since: str | None = None, include_failed: bool = True, event_type: str | None = None,
+                group: str | None = None, min_people: int | None = None, q: str | None = None):
+    f = _filters(camera_id, risk_level, anomaly_only, status, range, since, include_failed, event_type, group, min_people)
+    if q:
+        return [_brief(e) for e in _store_call(store.search, q, None, size=limit, **f)]
     return [_brief(e) for e in _store_call(store.search, None, None, size=limit, **f)]
 
 
 def _brief(e: dict) -> dict:
     e.pop("raw_response", None)
     return e
+
+
+@app.get("/api/events/status-counts")
+def status_counts(camera_id: str | None = None, risk_level: str | None = None, anomaly_only: bool = False,
+                  range: str | None = None, event_type: str | None = None, group: str | None = None,
+                  min_people: int | None = None):
+    """Counts per alert status for the Live panel buttons (same filters as /api/events)."""
+    f = _filters(camera_id, risk_level, anomaly_only, None, range, None, False, event_type, group, min_people)
+    return _store_call(store.status_counts, **f)
 
 
 @app.get("/api/alerts")
@@ -226,9 +257,38 @@ def get_event(event_id: str):
     return ev
 
 
+Status = Literal["acknowledged", "false_alarm", "ignored", "open"]
+
+
 class AckIn(BaseModel):
-    status: Literal["acknowledged", "false_alarm", "open"] = "acknowledged"
+    status: Status = "acknowledged"   # acknowledged = confirmed true alarm
     note: str | None = Field(default=None, max_length=1000)
+
+
+class BulkAckIn(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=500)
+    status: Status
+    note: str | None = Field(default=None, max_length=1000)
+
+
+def _status_fields(ev: dict, status: str, note: str | None) -> dict:
+    if status == "open":
+        return {"status": "open", "ack_at": None, "ack_note": None, "ack_delay_sec": None}
+    now = datetime.now(timezone.utc)
+    created = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00"))
+    return {"status": status, "ack_at": now.isoformat(), "ack_note": note,
+            "ack_delay_sec": round((now - created).total_seconds(), 1)}
+
+
+@app.post("/api/events/bulk-ack")
+def bulk_acknowledge(body: BulkAckIn):
+    done = []
+    for eid in body.ids:
+        ev = _store_call(store.get, eid)
+        if ev:
+            _store_call(store.update, eid, _status_fields(ev, body.status, body.note))
+            done.append(eid)
+    return {"updated": len(done), "ids": done}
 
 
 @app.post("/api/events/{event_id}/ack")
@@ -236,13 +296,7 @@ def acknowledge(event_id: str, body: AckIn):
     ev = _store_call(store.get, event_id)
     if not ev:
         raise HTTPException(404, "Event not found")
-    now = datetime.now(timezone.utc)
-    if body.status == "open":
-        fields = {"status": "open", "ack_at": None, "ack_note": None, "ack_delay_sec": None}
-    else:
-        created = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00"))
-        fields = {"status": body.status, "ack_at": now.isoformat(), "ack_note": body.note,
-                  "ack_delay_sec": round((now - created).total_seconds(), 1)}
+    fields = _status_fields(ev, body.status, body.note)
     _store_call(store.update, event_id, fields)
     return {**ev, **fields}
 

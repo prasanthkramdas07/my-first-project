@@ -42,7 +42,7 @@ JSON fields (use null when not mentioned):
 - "risk_level": low, medium, high or null
 - "event_type": one value from the event types list, or null
 - "anomaly_only": true when the question is about anomalies, alerts, incidents or suspicious events
-- "status": open, acknowledged, false_alarm or null
+- "status": open, acknowledged, false_alarm, ignored or null
 - "text": short description to search for when the question describes something specific
   that is not covered by the fields above (e.g. "red car", "man with backpack"), else null
 - "group_by": for reports: event_type, camera, risk_level, scene_type, tag, object, status, hour or day

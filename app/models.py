@@ -14,6 +14,7 @@ class CameraIn(BaseModel):
     lng: float = Field(ge=-180, le=180)
     interval_sec: float = Field(default=10, ge=1, le=86400)
     prompt: str | None = Field(default=None, max_length=4000)
+    group_name: str | None = Field(default=None, max_length=60, description="Camera group / zone, e.g. Perimeter")
     enabled: bool = True
 
 
@@ -25,4 +26,5 @@ class CameraUpdate(BaseModel):
     lng: float | None = Field(default=None, ge=-180, le=180)
     interval_sec: float | None = Field(default=None, ge=1, le=86400)
     prompt: str | None = Field(default=None, max_length=4000)
+    group_name: str | None = Field(default=None, max_length=60)
     enabled: bool | None = None

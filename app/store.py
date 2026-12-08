@@ -27,6 +27,7 @@ from .config import settings
 log = logging.getLogger("store")
 
 RANGES = {  # dashboard range -> (timedelta, histogram bucket seconds)
+    "30m": (timedelta(minutes=30), 120),
     "1h": (timedelta(hours=1), 300),
     "6h": (timedelta(hours=6), 1800),
     "24h": (timedelta(hours=24), 3600),
@@ -75,6 +76,18 @@ def range_bounds(range_key: str) -> tuple[datetime, datetime, int]:
 
 def _parse_ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def _vals(v) -> list:
+    """Filter value -> list (filters accept one value, a list, or a comma-separated string)."""
+    if v is None or v == "" or v == []:
+        return []
+    if isinstance(v, (list, tuple, set)):
+        return [x for x in v if x not in (None, "")]
+    return [x.strip() for x in str(v).split(",") if x.strip()]
+
+
+ALERT_STATUSES = ["open", "acknowledged", "false_alarm", "ignored"]
 
 
 # report(): group_by name -> Elasticsearch field
@@ -197,16 +210,17 @@ class ElasticStore:
     @staticmethod
     def _filters(f: dict) -> list[dict]:
         out = []
-        if f.get("camera_id"):
-            out.append({"term": {"camera_id": f["camera_id"]}})
-        if f.get("risk_level"):
-            out.append({"term": {"risk_level": f["risk_level"]}})
+        for key, field in (("camera_id", "camera_id"), ("risk_level", "risk_level"), ("status", "status"),
+                           ("event_type", "event_types")):
+            vals = _vals(f.get(key))
+            if len(vals) == 1:
+                out.append({"term": {field: vals[0]}})
+            elif vals:
+                out.append({"terms": {field: vals}})
         if f.get("anomaly_only"):
             out.append({"term": {"anomaly_detected": True}})
-        if f.get("status"):
-            out.append({"term": {"status": f["status"]}})
-        if f.get("event_type"):
-            out.append({"term": {"event_types": f["event_type"]}})
+        if f.get("min_people"):
+            out.append({"range": {"people_count": {"gte": int(f["min_people"])}}})
         rng = {}
         if f.get("since"):
             rng["gte"] = f["since"]
@@ -281,7 +295,7 @@ class ElasticStore:
             "events": okb["doc_count"], "failed": a["failed"]["doc_count"],
             "anomalies": okb["anomalies"]["doc_count"], "high_risk": okb["high"]["doc_count"],
             "open_alerts": status.get("open", 0), "acknowledged": status.get("acknowledged", 0),
-            "false_alarms": status.get("false_alarm", 0),
+            "false_alarms": status.get("false_alarm", 0), "ignored": status.get("ignored", 0),
             "avg_people": okb["people"]["avg"], "peak_people": int(okb["people"]["max"] or 0),
             "avg_vehicles": okb["vehicles"]["avg"], "peak_vehicles": int(okb["vehicles"]["max"] or 0),
             "avg_latency_ms": okb["latency"]["value"], "mtta_sec": okb["mtta"]["value"],
@@ -301,6 +315,15 @@ class ElasticStore:
                           "avg_vehicles": round(b["vehicles"]["value"] or 0, 1)}
                          for b in okb["timeline"]["buckets"]],
         }
+
+    def status_counts(self, **f) -> dict:
+        if not self.es.indices.exists(index=settings.ES_INDEX):
+            return {}
+        self._ensure_index()
+        f = {k: v for k, v in f.items() if k != "status"}
+        r = self.es.search(index=settings.ES_INDEX, size=0, query={"bool": {"filter": self._filters(f)}},
+                           aggs={"s": {"terms": {"field": "status", "size": 10}}})
+        return {b["key"]: b["doc_count"] for b in r["aggregations"]["s"]["buckets"]}
 
     def report(self, since: str, until: str, group_by: str = "event_type", interval: str = "day",
                tz: str | None = None, **f) -> dict:
@@ -432,15 +455,16 @@ class MemoryStore:
     def _match(self, d: dict, f: dict) -> bool:
         if not f.get("include_failed") and not d.get("analysis_ok"):
             return False
-        if f.get("camera_id") and d.get("camera_id") != f["camera_id"]:
-            return False
-        if f.get("risk_level") and d.get("risk_level") != f["risk_level"]:
+        for key in ("camera_id", "risk_level", "status"):
+            vals = _vals(f.get(key))
+            if vals and d.get(key) not in vals:
+                return False
+        types = _vals(f.get("event_type"))
+        if types and not set(types) & set(d.get("event_types") or []):
             return False
         if f.get("anomaly_only") and not d.get("anomaly_detected"):
             return False
-        if f.get("status") and d.get("status") != f["status"]:
-            return False
-        if f.get("event_type") and f["event_type"] not in (d.get("event_types") or []):
+        if f.get("min_people") and (d.get("people_count") or 0) < int(f["min_people"]):
             return False
         ts = _parse_ts(d["timestamp"])
         if f.get("since") and ts < _parse_ts(f["since"]):
@@ -494,7 +518,7 @@ class MemoryStore:
             "anomalies": sum(1 for d in ok if d.get("anomaly_detected")),
             "high_risk": sum(1 for d in ok if d.get("risk_level") == "high"),
             "open_alerts": status.get("open", 0), "acknowledged": status.get("acknowledged", 0),
-            "false_alarms": status.get("false_alarm", 0),
+            "false_alarms": status.get("false_alarm", 0), "ignored": status.get("ignored", 0),
             "avg_people": sum(people) / len(people) if people else None, "peak_people": max(people, default=0),
             "avg_vehicles": sum(vehicles) / len(vehicles) if vehicles else None, "peak_vehicles": max(vehicles, default=0),
             "avg_latency_ms": sum(lat) / len(lat) if lat else None, "mtta_sec": sum(acks) / len(acks) if acks else None,
@@ -533,6 +557,11 @@ class MemoryStore:
             "by_camera": sorted(cams.values(), key=lambda c: c["events"], reverse=True),
             "timeline": timeline,
         }
+
+    def status_counts(self, **f) -> dict:
+        f = {k: v for k, v in f.items() if k != "status"}
+        with self._lock:
+            return dict(Counter(d.get("status") for d in self._docs.values() if self._match(d, f)))
 
     def report(self, since: str, until: str, group_by: str = "event_type", interval: str = "day",
                tz: str | None = None, **f) -> dict:

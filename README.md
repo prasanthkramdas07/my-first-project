@@ -23,6 +23,17 @@ flowchart LR
   ES --> DASH[Dashboard · KPIs · Live events · Search]
 ```
 
+### GUI layout
+
+| Section | Tabs | What operators do there |
+|---|---|---|
+| **Live** | **Events** | Event panel (New / True / False / Ignore, filters for cameras, event types, camera groups, time window, advanced filters, bulk select) beside a satellite map with live camera pins |
+| | **Cameras** | Add or edit cameras (source, interval, group, custom instructions) and place them on the map |
+| **Investigation** | **Ask AI** · **Search** · **Event history** | Questions in plain language, semantic search, and every analysed snapshot |
+| **Reports** | **Dashboard** | KPIs and charts, CSV export |
+
+Alert statuses: **New** (needs review) → the operator marks it **True** (real incident), **False** (false alarm) or **Ignore**.
+
 ## 1. Quick start (Docker, no GPU needed)
 
 ```bash
@@ -155,7 +166,8 @@ All settings are environment variables. See `.env.example` for the full list. Ke
 | `STORE_BACKEND` | `elasticsearch` | `memory` = demo without Elasticsearch (single process only) |
 | `SNAPSHOT_RETENTION_DAYS` | `7` | Snapshot images are deleted after this (0 = keep) |
 | `EVENT_RETENTION_DAYS` | `0` | Elasticsearch events are deleted after this (0 = keep) |
-| `MAP_TILE_URL` | OpenStreetMap | Point at a local tile server for offline sites |
+| `MAP_TILE_URL` | OpenStreetMap | Street map tiles; point at a local tile server for offline sites |
+| `MAP_SATELLITE_URL` | Esri World Imagery | Satellite tiles for the Live map (empty = street map only) |
 | `APP_TIMEZONE` | `Asia/Dubai` | Timezone for "today" / "last week" in Ask AI (the browser's timezone is used when sent) |
 | `ASSISTANT_LLM_SUMMARY` | `true` | Qwen adds a short insight under report answers |
 
@@ -180,9 +192,12 @@ Tests: `pip install pytest && pytest -q`
 | PATCH/DELETE | `/api/cameras/{id}` | Edit / delete |
 | POST | `/api/cameras/{id}/start`, `/stop` | Control capture |
 | POST | `/api/uploads` | Upload a video file |
-| GET | `/api/events` | Latest events (filters: camera_id, risk_level, anomaly_only, status, range) |
+| GET | `/api/events` | Latest events. Filters: camera_id, event_type, status, group (comma-separated lists; `status=alerts` = every alert status), risk_level, min_people, q, range (30m, 1h, 6h, 24h, 7d, 30d) |
 | GET | `/api/events/{id}` | Event detail including the raw model answer |
-| POST | `/api/events/{id}/ack` | `{"status": "acknowledged" \| "false_alarm" \| "open", "note": "..."}` |
+| POST | `/api/events/{id}/ack` | `{"status": "acknowledged" (True) \| "false_alarm" \| "ignored" \| "open" (New), "note": "..."}` |
+| POST | `/api/events/bulk-ack` | Same, for many events: `{"ids": [...], "status": "ignored"}` |
+| GET | `/api/events/status-counts` | Counts per status for the Live buttons (same filters as `/api/events`) |
+| GET | `/api/camera-groups` | Camera groups |
 | GET | `/api/alerts` | Open alerts |
 | GET | `/api/search?q=...` | Hybrid semantic (kNN) + keyword search |
 | GET | `/api/kpis?range=24h` | Dashboard KPIs and chart data |
