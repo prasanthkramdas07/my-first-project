@@ -102,8 +102,17 @@
           <label id="f-source-box" hidden>Source
             <input id="f-source" placeholder="rtsp://user:pass@192.168.1.10:554/stream1"></label>
           <label>Snapshot interval (seconds)<input id="f-interval" type="number" min="1" step="1" value="10" required></label>
-          <label>Custom instructions for Qwen <span class="muted small">(optional)</span>
-            <textarea id="f-prompt" rows="2" placeholder="e.g. Check if workers wear helmets. Count people in the queue."></textarea></label>
+          <label>Vertical
+            <select id="f-vertical"><option value="">Not set (AI will suggest)</option></select></label>
+          <div class="uc-pick">
+            <div class="row-between"><span class="lbl">Use cases <span class="muted small" id="f-uc-count"></span></span>
+              <span><label class="check small"><input type="checkbox" id="f-uc-all"> all verticals</label>
+              <button type="button" class="btn small" id="f-suggest" hidden title="Let Qwen look at the latest snapshot and suggest use cases">✦ Suggest with AI</button></span></div>
+            <div id="f-uc-list" class="uc-list"></div>
+            <div class="muted small">No use cases? Qwen suggests them after the first snapshot. You approve them.</div>
+          </div>
+          <label>Extra instructions for Qwen <span class="muted small">(optional)</span>
+            <textarea id="f-prompt" rows="2" placeholder="Anything about this scene Qwen should know, e.g. the left door is a staff entrance."></textarea></label>
           <div class="latlng">
             <label>Latitude<input id="f-lat" type="number" step="any" required></label>
             <label>Longitude<input id="f-lng" type="number" step="any" required></label>
@@ -163,19 +172,17 @@
   <div id="s-list" class="event-grid"></div>
 </section>
 
-<!-- ========================================================= INVESTIGATION · EVENT HISTORY -->
+<!-- ========================================================= INVESTIGATION · SNAPSHOT HISTORY (metadata index) -->
 <section class="page" id="page-events">
   <div class="filters">
     <div class="seg" id="e-mode">
       <button data-mode="all" class="active">All snapshots</button>
-      <button data-mode="anomaly">Anomalies</button>
-      <button data-mode="open">New alerts</button>
+      <button data-mode="events">With events</button>
       <button data-mode="failed">Failed</button>
     </div>
     <label>Camera <select id="e-camera" class="camera-select"><option value="">All cameras</option></select></label>
-    <label>Risk
-      <select id="e-risk"><option value="">All</option><option value="high">High</option>
-        <option value="medium">Medium</option><option value="low">Low</option></select></label>
+    <label>Use case <select id="e-uc"><option value="">Any</option></select></label>
+    <span class="muted small">Every analysed snapshot from the metadata index, with each use-case answer.</span>
     <span class="spacer"></span>
     <label class="check"><input type="checkbox" id="e-live" checked> Live</label>
   </div>
@@ -201,14 +208,37 @@
     <button class="btn" id="d-export">Export CSV</button>
   </div>
   <div class="kpis" id="kpis"></div>
+  <div class="section-head" id="uckpi-head"><h3>Use case KPIs</h3><span class="muted small">measured by Qwen on every snapshot · aggregated by Elasticsearch from va-metadata</span></div>
+  <div class="uckpis" id="uckpis"></div>
+  <div class="section-head"><h3>Events and activity</h3></div>
   <div class="charts">
     <div class="card wide"><h3>Events over time</h3><div class="chart-box"><canvas id="c-timeline"></canvas></div></div>
-    <div class="card"><h3>Risk level</h3><div class="chart-box"><canvas id="c-risk"></canvas></div></div>
-    <div class="card"><h3>Events by camera <span class="muted small">click a bar to open events</span></h3><div class="chart-box"><canvas id="c-camera"></canvas></div></div>
+    <div class="card"><h3>Event severity</h3><div class="chart-box"><canvas id="c-risk"></canvas></div></div>
+    <div class="card"><h3>Snapshots by camera <span class="muted small">with and without events</span></h3><div class="chart-box"><canvas id="c-camera"></canvas></div></div>
     <div class="card wide"><h3>Occupancy trend <span class="muted small">average people and vehicles per snapshot</span></h3><div class="chart-box"><canvas id="c-occupancy"></canvas></div></div>
-    <div class="card"><h3>Events by type <span class="muted small">click a bar to open events</span></h3><div class="chart-box"><canvas id="c-anomalies"></canvas></div></div>
+    <div class="card"><h3>Events by use case <span class="muted small">click a bar to open events</span></h3><div class="chart-box"><canvas id="c-anomalies"></canvas></div></div>
     <div class="card"><h3>Top tags</h3><div class="chart-box"><canvas id="c-tags"></canvas></div></div>
     <div class="card"><h3>Latest new alerts</h3><div id="d-alerts" class="mini-list"></div></div>
+  </div>
+</section>
+
+<!-- ========================================================= REPORTS · USE CASES (library) -->
+<section class="page" id="page-usecases">
+  <div class="uc-lib">
+    <aside class="card">
+      <h3>Verticals</h3>
+      <div id="vert-list" class="vert-list"></div>
+      <form id="vert-form" class="row-between" style="margin-top:10px" autocomplete="off">
+        <input id="vert-name" placeholder="New vertical, e.g. Hospital" maxlength="60" required style="flex:1">
+        <button class="btn small primary">Add</button>
+      </form>
+    </aside>
+    <div class="card">
+      <div class="row-between"><h3 id="uc-title">Use cases</h3><button class="btn small primary" id="uc-add">+ Add use case</button></div>
+      <div class="muted small" style="margin:-4px 0 10px">Event use cases raise an alert when detected. KPI use cases are measured on every snapshot (when due) and only raise an alert past their threshold.</div>
+      <table class="uc-table"><thead><tr><th>Use case</th><th>Type</th><th>Rule</th><th>Every</th><th>Cameras</th><th></th></tr></thead>
+        <tbody id="uc-rows"></tbody></table>
+    </div>
   </div>
 </section>
 

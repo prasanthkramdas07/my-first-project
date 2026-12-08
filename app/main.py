@@ -14,11 +14,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assistant, db, embeddings, inference
+from . import assistant, db, embeddings, inference, profiling
 from .config import settings
 from .manager import manager
-from .models import CameraIn, CameraUpdate
-from .store import ALERT_STATUSES, RANGES, range_bounds, store
+from .models import CameraIn, CameraUpdate, UseCaseIn, UseCaseUpdate, VerticalIn, VerticalUpdate
+from .store import ALERT_STATUSES, RANGES, meta, range_bounds, store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("pika").setLevel(logging.CRITICAL)
@@ -61,10 +61,16 @@ def health():
     return {
         "ai": inference.ping(),
         "embeddings": {"enabled": embeddings.enabled(), "model": settings.EMBED_MODEL, "url": settings.EMBED_BASE_URL},
-        "store": store.health(),
+        "store": _store_health(),
         "queue": manager.queue_status(),
         "cameras": manager.overview(),
     }
+
+
+def _store_health() -> dict:
+    ev, md = store.health(), meta.health()
+    return {**ev, "ok": ev.get("ok") and md.get("ok"), "events_index": ev.get("index"), "events": ev.get("documents"),
+            "metadata_index": md.get("index"), "metadata": md.get("documents"), "error": ev.get("error") or md.get("error")}
 
 
 # ============================================================================ cameras
@@ -78,7 +84,15 @@ def _check_source(source_type: str, source: str):
 
 
 def _with_status(cam: dict) -> dict:
-    return {**cam, "status": manager.camera_status(cam["id"])}
+    return {**cam, "status": manager.camera_status(cam["id"]), "use_case_ids": db.camera_use_case_ids(cam["id"]),
+            "pending_suggestions": len(db.list_suggestions(cam["id"]))}
+
+
+def _check_use_cases(ids: list[str] | None):
+    if ids:
+        unknown = [u for u in ids if not db.get_use_case(u)]
+        if unknown:
+            raise HTTPException(400, f"Unknown use case(s): {', '.join(unknown)}")
 
 
 @app.get("/api/cameras")
@@ -90,8 +104,14 @@ def list_cameras():
 def create_camera(body: CameraIn):
     _check_source(body.source_type, body.source)
     data = body.model_dump()
+    ucs = data.pop("use_case_ids")
+    _check_use_cases(ucs)
+    if data.get("vertical_id") and not db.get_vertical(data["vertical_id"]):
+        raise HTTPException(400, "Unknown vertical")
     data["interval_sec"] = max(data["interval_sec"], settings.MIN_INTERVAL_SEC)
     cam = db.create_camera(data)
+    if ucs:
+        db.set_camera_use_cases(cam["id"], ucs)
     if cam["enabled"]:
         manager.start_camera(cam)
     return _with_status(cam)
@@ -109,7 +129,13 @@ def update_camera(cam_id: str, body: CameraUpdate):
         data["interval_sec"] = max(data["interval_sec"], settings.MIN_INTERVAL_SEC)
     if "prompt" in data and data["prompt"] is None:
         data["prompt"] = ""
+    ucs = data.pop("use_case_ids", None)
+    _check_use_cases(ucs)
+    if "vertical_id" in data and data["vertical_id"] is None:
+        data["vertical_id"] = ""
     cam = db.update_camera(cam_id, data)
+    if ucs is not None:
+        db.set_camera_use_cases(cam_id, ucs)
     if cam["enabled"]:
         manager.start_camera(cam)  # restart with new settings
     else:
@@ -254,7 +280,32 @@ def get_event(event_id: str):
     ev = _store_call(store.get, event_id)
     if not ev:
         raise HTTPException(404, "Event not found")
+    if ev.get("metadata_id"):
+        md = _store_call(meta.get, ev["metadata_id"])
+        if md:
+            ev["metadata"] = md
     return ev
+
+
+@app.get("/api/snapshots")
+def list_snapshots(limit: int = Query(30, ge=1, le=500), camera_id: str | None = None, range: str | None = None,
+                   with_events: bool = False, include_failed: bool = True, failed_only: bool = False,
+                   use_case: str | None = None, group: str | None = None, q: str | None = None):
+    """Metadata index: every analysed snapshot (also those without events)."""
+    f = _filters(camera_id, None, with_events, None, range, None, include_failed or failed_only, use_case, group, None)
+    rows = _store_call(meta.search, q or None, None, size=limit if not failed_only else 500, **f)
+    if failed_only:
+        rows = [r for r in rows if not r.get("analysis_ok")][:limit]
+    return [_brief(r) for r in rows]
+
+
+@app.get("/api/snapshots/{snapshot_id}")
+def get_snapshot(snapshot_id: str):
+    md = _store_call(meta.get, snapshot_id)
+    if not md:
+        raise HTTPException(404, "Snapshot not found")
+    md["events"] = [e for e in (_store_call(store.get, i) for i in md.get("event_ids") or []) if e]
+    return md
 
 
 Status = Literal["acknowledged", "false_alarm", "ignored", "open"]
@@ -310,7 +361,7 @@ def search(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=10
     except Exception as exc:
         logging.getLogger("api").warning("query embedding failed, using keyword search only: %s", exc)
     f = _filters(camera_id, risk_level, anomaly_only, None, range)
-    results = [_brief(e) for e in _store_call(store.search, q, vector, size=limit, **f)]
+    results = [_brief(e) for e in _store_call(meta.search, q, vector, size=limit, **f)]  # forensics: every snapshot
     return {"semantic": vector is not None, "results": results}
 
 
@@ -319,11 +370,22 @@ def search(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=10
 def kpis(range: str = "24h", camera_id: str | None = None, risk_level: str | None = None, anomaly_only: bool = False):
     if range not in RANGES:
         raise HTTPException(400, f"range must be one of {', '.join(RANGES)}")
-    data = _store_call(store.kpis, range, camera_id=camera_id or None, risk_level=risk_level or None,
-                       anomaly_only=anomaly_only)
-    data["cameras"] = manager.overview()
-    data["range"] = range
-    return data
+    km = _store_call(meta.kpis, range, camera_id=camera_id or None, anomaly_only=anomaly_only)   # every snapshot
+    ke = _store_call(store.kpis, range, camera_id=camera_id or None, risk_level=risk_level or None)  # events
+    tm, te = km["totals"], ke["totals"]
+    totals = {
+        "snapshots": tm.get("events", 0), "failed": tm.get("failed", 0),
+        "events": te.get("events", 0), "snapshots_with_events": tm.get("anomalies", 0), "event_rate": tm.get("anomaly_rate", 0),
+        "high_risk": te.get("high_risk", 0), "open_alerts": te.get("open_alerts", 0), "acknowledged": te.get("acknowledged", 0),
+        "false_alarms": te.get("false_alarms", 0), "ignored": te.get("ignored", 0), "mtta_sec": te.get("mtta_sec"),
+        **{k: tm.get(k) for k in ("avg_people", "peak_people", "avg_vehicles", "peak_vehicles", "avg_latency_ms")},
+    }
+    ev_by_t = {b["t"]: b["events"] for b in ke.get("timeline", [])}
+    timeline = [{**b, "anomalies": ev_by_t.get(b["t"], 0)} for b in km.get("timeline", [])]
+    names = {u["id"]: u["name"] for u in db.list_use_cases()}
+    return {"range": range, "totals": totals, "timeline": timeline, "risk": ke.get("risk", {}),
+            "event_types": ke.get("event_types", []), "use_case_names": names,
+            "by_camera": km.get("by_camera", []), "top_tags": km.get("top_tags", []), "cameras": manager.overview()}
 
 
 # ============================================================================ Ask AI
@@ -343,3 +405,173 @@ def ask_ai(body: AskIn):
     except Exception as exc:
         logging.getLogger("api").exception("assistant failed")
         raise HTTPException(503, f"Could not answer: {exc}")
+
+
+# ============================================================================ verticals + use cases
+@app.get("/api/verticals")
+def list_verticals():
+    return db.list_verticals()
+
+
+@app.post("/api/verticals", status_code=201)
+def create_vertical(body: VerticalIn):
+    return db.create_vertical(body.name, body.description)
+
+
+@app.patch("/api/verticals/{vid}")
+def update_vertical(vid: str, body: VerticalUpdate):
+    if not db.get_vertical(vid):
+        raise HTTPException(404, "Vertical not found")
+    return db.update_vertical(vid, body.model_dump(exclude_unset=True))
+
+
+@app.delete("/api/verticals/{vid}", status_code=204)
+def delete_vertical(vid: str):
+    if not db.delete_vertical(vid):
+        raise HTTPException(404, "Vertical not found")
+
+
+def _check_uc(d: dict):
+    if d.get("vertical_id") and not db.get_vertical(d["vertical_id"]):
+        raise HTTPException(400, "Unknown vertical")
+    if d.get("kind") == "kpi":
+        lo, hi, t = d.get("scale_min", 0), d.get("scale_max", 10), d.get("alert_threshold")
+        if hi <= lo:
+            raise HTTPException(400, "scale_max must be greater than scale_min")
+        if t is not None and not (lo <= t <= hi):
+            raise HTTPException(400, f"alert_threshold must be between {lo:g} and {hi:g}")
+
+
+@app.get("/api/use-cases")
+def list_use_cases(vertical_id: str | None = None):
+    cams = db.list_cameras()
+    out = []
+    for u in db.list_use_cases(vertical_id):
+        u["camera_count"] = sum(1 for c in cams if u["id"] in db.camera_use_case_ids(c["id"]))
+        out.append(u)
+    return out
+
+
+@app.post("/api/use-cases", status_code=201)
+def create_use_case(body: UseCaseIn):
+    d = body.model_dump()
+    _check_uc(d)
+    return db.create_use_case({**d, "source": "user"})
+
+
+@app.patch("/api/use-cases/{uid}")
+def update_use_case(uid: str, body: UseCaseUpdate):
+    old = db.get_use_case(uid)
+    if not old:
+        raise HTTPException(404, "Use case not found")
+    d = body.model_dump(exclude_unset=True)
+    _check_uc({**old, **d})
+    return db.update_use_case(uid, d)
+
+
+@app.delete("/api/use-cases/{uid}", status_code=204)
+def delete_use_case(uid: str):
+    if not db.delete_use_case(uid):
+        raise HTTPException(404, "Use case not found")
+
+
+def _latest_snapshot(cam_id: str) -> tuple[bytes, str]:
+    url = manager.camera_status(cam_id).get("last_snapshot_url")
+    if not url:
+        rows = meta.search(None, None, size=1, camera_id=cam_id, include_failed=True)
+        url = rows[0].get("snapshot_url") if rows else None
+    path = settings.snapshots_dir / (url or "").removeprefix("/snapshots/")
+    if not url or not path.is_file():
+        raise HTTPException(409, "This camera has no snapshot yet. Start it and wait for the first snapshot.")
+    return path.read_bytes(), url
+
+
+@app.post("/api/use-cases/{uid}/test")
+def test_use_case(uid: str, camera_id: str):
+    """Try a use case on the camera's latest snapshot now. Nothing is stored."""
+    uc, cam = db.get_use_case(uid), db.get_camera(camera_id)
+    if not uc or not cam:
+        raise HTTPException(404, "Use case or camera not found")
+    jpeg, url = _latest_snapshot(camera_id)
+    try:
+        analysis, raw = inference.analyze(jpeg, cam, datetime.now(timezone.utc).isoformat(), [uc])
+    except Exception as exc:
+        raise HTTPException(503, f"AI server error: {exc}")
+    from .processor import rule_fired
+    r = analysis.get("uc_results", {}).get(uid)
+    return {"use_case_id": uid, "camera": cam["name"], "snapshot_url": url, "answered": r is not None,
+            "result": r, "would_raise_event": bool(r and rule_fired(uc, r)), "raw_response": raw[:4000]}
+
+
+# ============================================================================ AI suggestions (operator approves)
+@app.post("/api/cameras/{cam_id}/suggest")
+def suggest_use_cases(cam_id: str):
+    if not db.get_camera(cam_id):
+        raise HTTPException(404, "Camera not found")
+    jpeg, _ = _latest_snapshot(cam_id)
+    try:
+        return profiling.suggest(cam_id, jpeg)
+    except Exception as exc:
+        raise HTTPException(503, f"Scene profiling failed: {exc}")
+
+
+@app.get("/api/suggestions")
+def list_suggestions(camera_id: str | None = None, status: str | None = "pending"):
+    ucs = {u["id"]: u for u in db.list_use_cases()}
+    verts = {v["id"]: v["name"] for v in db.list_verticals()}
+    out = []
+    for sg in db.list_suggestions(camera_id, status or None):
+        if sg["kind"] == "use_case":
+            sg["use_case"] = ucs.get(sg["value"])
+        elif sg["kind"] == "vertical":
+            sg["vertical_name"] = verts.get(sg["value"], sg["value"])
+        out.append(sg)
+    return out
+
+
+@app.post("/api/suggestions/{sid}/accept")
+def accept_suggestion(sid: str):
+    try:
+        result = profiling.accept(sid)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    sg = db.get_suggestion(sid)
+    cam = db.get_camera(sg["camera_id"]) if sg else None
+    if cam and sg["kind"] == "vertical" and cam["enabled"]:
+        manager.start_camera(cam)  # new snapshots carry the new vertical
+    return result
+
+
+@app.post("/api/suggestions/{sid}/reject")
+def reject_suggestion(sid: str):
+    sg = db.get_suggestion(sid)
+    if not sg:
+        raise HTTPException(404, "Suggestion not found")
+    db.set_suggestion_status(sid, "rejected")
+    return {"suggestion": sid, "status": "rejected"}
+
+
+# ============================================================================ KPI use cases (from the metadata index)
+@app.get("/api/kpi-scores")
+def kpi_scores(range: str = "24h", camera_id: str | None = None, group: str | None = None):
+    """Every KPI use case: latest value, average, minimum, breaches, trend and per-camera values -
+    aggregated by Elasticsearch from uc.<id>.score in the metadata index."""
+    if range not in RANGES:
+        raise HTTPException(400, f"range must be one of {', '.join(RANGES)}")
+    start, end, bucket = range_bounds(range)
+    f = _filters(camera_id, None, False, None, None, None, False, None, group, None)
+    kpi_ucs = [u for u in db.list_use_cases() if u["kind"] == "kpi"]
+    data = _store_call(meta.kpi_scores, kpi_ucs, start.isoformat(), end.isoformat(), bucket, f.get("camera_id"))
+    names = {c["id"]: c["name"] for c in db.list_cameras()}
+    assigned = {u["id"] for c in db.list_cameras() for u in [{"id": x} for x in db.camera_use_case_ids(c["id"])]}
+    out = []
+    for u in kpi_ucs:
+        d = data.get(u["id"])
+        if not d and u["id"] not in assigned:
+            continue  # not used by any camera and no data: keep the dashboard short
+        d = d or {"count": 0, "avg": None, "min": None, "max": None, "breaches": 0, "latest": None, "cameras": [], "timeline": []}
+        for c in d["cameras"]:
+            c["camera_name"] = names.get(c["camera_id"], (c.get("latest") or {}).get("camera_name") or c["camera_id"])
+        out.append({**{k: u[k] for k in ("id", "name", "question", "vertical_id", "scale_min", "scale_max", "unit",
+                                          "higher_is_better", "alert_threshold", "interval_sec", "enabled")}, **d})
+    return {"range": range, "kpis": out}

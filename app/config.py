@@ -35,7 +35,10 @@ class Settings:
     ES_PASSWORD = os.getenv("ES_PASSWORD", "")
     ES_API_KEY = os.getenv("ES_API_KEY", "")
     ES_VERIFY_CERTS = _bool("ES_VERIFY_CERTS", True)
-    ES_INDEX = os.getenv("ES_INDEX", "video-analytics")
+    # Every analysed snapshot (all metadata + every use-case answer) - KPIs, forensics, Ask AI
+    ES_METADATA_INDEX = os.getenv("ES_METADATA_INDEX", "va-metadata")
+    # Only snapshots where a use-case rule fired - Live events, alerts, operator review
+    ES_EVENTS_INDEX = os.getenv("ES_EVENTS_INDEX", "va-events")
 
     # Message queue: "rabbitmq" (default) or "local" (in-process queue, no broker needed)
     QUEUE_BACKEND = os.getenv("QUEUE_BACKEND", "rabbitmq").lower()

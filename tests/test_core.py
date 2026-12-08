@@ -52,7 +52,7 @@ class FakeIndices:
     def get_mapping(self, index):
         return {index: {"mappings": self.created}}
 
-    def put_mapping(self, index, properties):
+    def put_mapping(self, index, properties, **kw):
         self.created["properties"].update(properties)
 
 

@@ -6,10 +6,10 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import db, mq, processor
+from . import db, mq, processor, profiling
 from .capture import CameraWorker, Snapshot
 from .config import settings
-from .store import store
+from .store import meta, store
 
 log = logging.getLogger("manager")
 
@@ -20,6 +20,7 @@ class Manager:
         self.publisher = None
         self.consumers: list = []
         self._stop = threading.Event()
+        self._profiled: set[str] = set()
 
     # ---------------------------------------------------------------- lifecycle
     def start(self):
@@ -64,8 +65,20 @@ class Manager:
 
     # ---------------------------------------------------------------- pipeline
     def _on_snapshot(self, snap: Snapshot):
-        meta = {k: snap[k] for k in ("camera", "timestamp", "rel_path", "video_position_sec")}
+        meta = {k: snap.get(k) for k in ("camera", "timestamp", "rel_path", "video_position_sec", "use_cases")}
         self.publisher.publish_snapshot(meta, snap["jpeg"])
+        self._maybe_profile(snap)
+
+    def _maybe_profile(self, snap):
+        """After a new camera's first snapshot, let Qwen suggest a vertical and use cases (operator approves)."""
+        cam = snap["camera"]
+        if cam["id"] in self._profiled:
+            return
+        self._profiled.add(cam["id"])
+        if db.camera_use_case_ids(cam["id"]) or db.list_suggestions(cam["id"], status=None):
+            return  # already configured, or suggested before
+        threading.Thread(target=profiling.suggest_safe, args=(cam["id"], snap["jpeg"]), daemon=True,
+                         name=f"profile-{cam['id']}").start()
 
     def overview(self) -> dict:
         states = [self.camera_status(c["id"])["state"] for c in db.list_cameras()]
@@ -106,9 +119,11 @@ class Manager:
                         if day_dir.is_dir() and day_dir.name < cutoff:
                             shutil.rmtree(day_dir, ignore_errors=True)
                 if settings.EVENT_RETENTION_DAYS > 0:
-                    n = store.delete_older_than((now - timedelta(days=settings.EVENT_RETENTION_DAYS)).isoformat())
-                    if n:
-                        log.info("retention: deleted %d old events", n)
+                    cutoff_iso = (now - timedelta(days=settings.EVENT_RETENTION_DAYS)).isoformat()
+                    for st in (store, meta):
+                        n = st.delete_older_than(cutoff_iso)
+                        if n:
+                            log.info("retention: deleted %d old docs from %s", n, st.index_name)
             except Exception as exc:
                 log.warning("retention job failed: %s", exc)
 

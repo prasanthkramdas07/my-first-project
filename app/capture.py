@@ -17,6 +17,7 @@ from typing import Callable
 
 import cv2
 
+from . import db
 from .config import settings
 
 log = logging.getLogger("capture")
@@ -26,7 +27,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 
 class Snapshot(dict):
-    """camera, jpeg (bytes), path, rel_path, timestamp, video_position_sec"""
+    """camera, jpeg (bytes), path, rel_path, timestamp, video_position_sec, use_cases (due on this snapshot)"""
 
 
 class CameraWorker(threading.Thread):
@@ -35,6 +36,7 @@ class CameraWorker(threading.Thread):
         self.cam = cam
         self.on_snapshot = on_snapshot
         self._stop_event = threading.Event()
+        self._uc_last: dict[str, float] = {}  # use case id -> monotonic time it was last asked
         self.status = {
             "state": "starting",
             "snapshots": 0,
@@ -156,5 +158,21 @@ class CameraWorker(threading.Thread):
         self.status["last_snapshot_url"] = f"/snapshots/{rel}"
         self.on_snapshot(Snapshot(
             camera=dict(self.cam), jpeg=jpeg, path=str(path), rel_path=rel,
-            timestamp=now.isoformat(), video_position_sec=video_position_sec,
+            timestamp=now.isoformat(), video_position_sec=video_position_sec, use_cases=self._due_use_cases(),
         ))
+
+    def _due_use_cases(self) -> list[dict]:
+        """The camera's use cases whose interval has passed (interval 0 = every snapshot)."""
+        try:
+            ucs = db.camera_use_cases(self.cam["id"])
+        except Exception as exc:
+            log.warning("could not load use cases: %s", exc)
+            return []
+        now, due = time.monotonic(), []
+        for u in ucs:
+            last = self._uc_last.get(u["id"])
+            if last is None or now - last >= float(u["interval_sec"] or 0) - 0.5:
+                self._uc_last[u["id"]] = now
+                due.append({k: u[k] for k in ("id", "name", "kind", "question", "severity", "min_confidence", "scale_min",
+                                              "scale_max", "unit", "higher_is_better", "alert_threshold", "vertical_id")})
+        return due

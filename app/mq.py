@@ -28,7 +28,7 @@ from .config import settings
 log = logging.getLogger("mq")
 
 Job = dict  # {"meta": {...}, "jpeg": bytes}
-Handler = Callable[[Job], dict | None]  # returns the event to publish (or None)
+Handler = Callable[[Job], list[dict] | dict | None]  # returns the events to publish
 
 
 def _queue_args() -> dict:
@@ -146,8 +146,8 @@ class RabbitConsumer(threading.Thread):
                     try:
                         meta = json.loads((props.headers or {}).get("meta", "{}"))
                         event = self.handler({"meta": meta, "jpeg": body})
-                        if event:
-                            self.publisher.publish_event(event)
+                        for ev in (event if isinstance(event, list) else [event] if event else []):
+                            self.publisher.publish_event(ev)
                     except Exception:
                         log.exception("failed to process snapshot")
                     ch.basic_ack(method.delivery_tag)  # failures are recorded as failed events, not retried forever
@@ -221,8 +221,8 @@ class LocalConsumer(threading.Thread):
                 continue  # stale
             try:
                 event = self.handler(job)
-                if event:
-                    self.bus.publish_event(event)
+                for ev in (event if isinstance(event, list) else [event] if event else []):
+                    self.bus.publish_event(ev)
             except Exception:
                 log.exception("failed to process snapshot")
 

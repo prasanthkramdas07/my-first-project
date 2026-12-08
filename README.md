@@ -1,26 +1,39 @@
 # Video Analytics Demo: cameras → RabbitMQ → Qwen3-VL → Elasticsearch
 
-Operators add cameras (video files, RTSP, HTTP/MJPEG, webcams) in a web GUI and pin them on a map.
-CPU workers take a snapshot of each camera at the configured interval and publish it to **RabbitMQ**.
-Inference workers send each snapshot to the central **Qwen3-VL** server. They turn the answer into
-structured metadata (summary, people/vehicle counts, objects, anomalies, risk level, tags), embed it with
-**Qwen3-Embedding**, and store it in **Elasticsearch** as text, vector, geo and time data.
-The GUI shows a KPI dashboard, live events with alerts, a camera map, natural-language search, and an
-**Ask AI** chat where operators ask questions like "Show me all the events today" or "Events report last week"
-and get back event snapshots or a report with bar charts.
+Operators add cameras (video files, RTSP, HTTP/MJPEG, webcams) in a web GUI, pin them on a map, pick the camera's
+**vertical** (road, mall, airport, park, parking, construction site, or one you add) and assign **use cases**:
+questions Qwen answers on every snapshot, such as *"Is there fire or smoke?"* or *"How clean is the park, 0–10?"*.
+If a camera has no use cases yet, **Qwen looks at the first snapshot and suggests a vertical and use cases**; the
+operator accepts or rejects each suggestion.
+
+CPU workers take a snapshot of each camera at its interval and publish it to **RabbitMQ**. Inference workers send it
+to the central **Qwen3-VL** server together with the camera's use cases. Every answer is stored, so nothing is lost:
+
+* **`va-metadata`**: one document per snapshot, **always**, even when nothing happened. It holds the scene summary,
+  people/vehicle counts, objects, tags, the answer to every use case (`uc.<id>.score / detected / confidence / reason`)
+  and a **Qwen3-Embedding** vector. It feeds the KPI dashboard and forensic search.
+* **`va-events`**: one document per use case whose rule fires: a detection above its minimum confidence, or a KPI
+  score past its alert threshold. Each event links to its snapshot (`metadata_id`) and has an operator status.
+
+The GUI shows live events with alerts on a satellite map, use case KPI cards (for example park cleanliness over the
+week), snapshot history, search, and an **Ask AI** chat ("How was park cleanliness this week?", "Events report last week").
 
 ```mermaid
 flowchart LR
-  GUI[Web GUI<br/>add camera + map pin] --> CFG[(Camera config<br/>SQLite)]
+  GUI[Web GUI<br/>camera + map pin + vertical + use cases] --> CFG[(SQLite<br/>cameras · verticals · use cases)]
   CFG --> CAP[Capture workers<br/>CPU, 1 thread per camera]
   SRC[Video file / RTSP / HTTP / webcam] --> CAP
-  CAP -- JPEG + metadata --> Q[[RabbitMQ<br/>video.snapshots]]
-  Q --> W[Inference workers<br/>in app or standalone]
-  W -- image + prompt --> AI[Central AI server<br/>Qwen3-VL]
-  W -- analysis text --> EMB[Qwen3-Embedding]
-  W --> ES[(Elasticsearch<br/>text + dense_vector + geo)]
+  CAP -- JPEG + due use cases --> Q[[RabbitMQ<br/>video.snapshots]]
+  Q --> W[Inference workers]
+  W -- image + use case questions --> AI[Central AI server<br/>Qwen3-VL]
+  AI -. first snapshot, no use cases .-> SUG[Suggestions<br/>operator approves]
+  SUG --> CFG
+  W -- summary --> EMB[Qwen3-Embedding]
+  W -- every snapshot --> MD[(Elasticsearch<br/>va-metadata)]
+  W -- rule fired --> EV[(Elasticsearch<br/>va-events)]
   W -- event.low/medium/high --> X{{RabbitMQ<br/>video.events}}
-  ES --> DASH[Dashboard · KPIs · Live events · Search]
+  MD --> DASH[KPI dashboard · forensics · Ask AI]
+  EV --> LIVE[Live events · alerts · reports]
 ```
 
 ### GUI layout
@@ -28,9 +41,10 @@ flowchart LR
 | Section | Tabs | What operators do there |
 |---|---|---|
 | **Live** | **Events** | Event panel (New / True / False / Ignore, filters for cameras, event types, camera groups, time window, advanced filters, bulk select) beside a satellite map with live camera pins |
-| | **Cameras** | Add or edit cameras (source, interval, group, custom instructions) and place them on the map |
-| **Investigation** | **Ask AI** · **Search** · **Event history** | Questions in plain language, semantic search, and every analysed snapshot |
-| **Reports** | **Dashboard** | KPIs and charts, CSV export |
+| | **Cameras** | Add or edit cameras (source, interval, group, vertical, use cases, extra instructions), place them on the map, review Qwen's suggestions |
+| **Investigation** | **Ask AI** · **Search** · **Snapshot history** | Questions in plain language, forensic search over every snapshot, all snapshots (or only those with events / failures) |
+| **Reports** | **Dashboard** | Use case KPI cards, event KPIs and charts, CSV export |
+| | **Use cases** | Add verticals; add, edit, disable or test use cases |
 
 Alert statuses: **New** (needs review) → the operator marks it **True** (real incident), **False** (false alarm) or **Ignore**.
 
@@ -42,11 +56,12 @@ docker compose --profile mock up -d --build
 # open http://localhost:8080
 ```
 
-To get a test video, upload any .mp4 in **Map & cameras**, or generate one:
+To get a test video, upload any .mp4 in **Live › Cameras**, or generate one:
 `docker compose exec app python tools/make_test_video.py data/videos/test_scene.mp4 60`
 
-Then add a camera: pick the video, set an interval (for example 5 s), click the map to set the location, and click **Add camera**.
-Events appear within seconds under **Live events**, and the **Dashboard** fills up.
+Then add a camera: pick the video, set an interval (for example 5 s), click the map to set the location, choose a
+vertical and tick use cases (or leave them empty and let Qwen suggest), and click **Add camera**.
+Events appear within seconds under **Live › Events**, and **Reports › Dashboard** fills up.
 
 | URL | What |
 |---|---|
@@ -82,64 +97,78 @@ EMBED_MODEL=qwen3-embedding:0.6b
 
 Restart with `docker compose up -d` (drop `--profile mock`). The **AI** pill in the GUI header turns green when the server answers.
 
-> If you change the embedding model later, its vector size may change. Use a new `ES_INDEX` name, or delete the old index.
+> If you change the embedding model later, its vector size may change. Use new `ES_METADATA_INDEX` / `ES_EVENTS_INDEX` names, or delete the old indices.
 
-## 3. How it works
+## 3. Verticals and use cases
+
+A **vertical** is the kind of place a camera watches. A **use case** is one question Qwen answers about a snapshot.
+The library starts with 6 verticals and 28 use cases (`app/library.py`); everything is editable under **Reports › Use cases**,
+and you can add verticals (Hospital, Port, School…) at any time.
+
+| Kind | Qwen answers | An event is raised when | Example |
+|---|---|---|---|
+| **event** | `detected` + `confidence` + `reason` | detected and confidence ≥ `min_confidence` | Fire / smoke, Unattended bag, Wrong-way driving |
+| **kpi** | `score` on a scale (`scale_min`–`scale_max`, optional unit) + `reason` | the score passes `alert_threshold` (below it if *higher is better*, above it otherwise). No threshold = measure only | Park cleanliness 0–10 (alert below 4), Queue length in people (alert above 15), Bin fill level % |
+
+Each use case also has a severity (low / medium / high) and an **interval**: `0` = every snapshot, or e.g. 600 s so
+"park cleanliness" is measured every 10 minutes while fire detection runs on every snapshot.
+The **Test** button runs a use case on a camera's current frame and shows Qwen's answer without storing anything.
+
+**AI suggestions:** after the first snapshot of a camera with no use cases, Qwen gets the image and the library and
+proposes a vertical, matching library use cases, and up to 3 new ones. They appear as **✦ Review N AI suggestions** on the
+camera. Nothing changes until the operator accepts; accepted new use cases are added to the library (marked ✦ AI) and can be
+reused by other cameras. **✦ Suggest with AI** in the camera form asks again at any time.
+
+## 4. How it works
 
 | Step | Component | Notes |
 |---|---|---|
-| Add camera | GUI → `POST /api/cameras` | Saved in `data/app.db`. Location is set by clicking the map, and pins can be dragged. |
-| Capture | `app/capture.py` | One CPU thread per camera. **Files** are played in real time (one frame per interval, looping). **Live streams** are read continuously so the frame is never stale. Broken streams reconnect automatically with back-off. Frames are resized to `MAX_IMAGE_WIDTH` and saved as JPEG. |
-| Queue | `app/mq.py` | Snapshot → durable queue `video.snapshots` (JPEG body + metadata header). The queue is capped at `QUEUE_SIZE` with **drop-head**, so the newest frames win, and stale frames expire after `SNAPSHOT_TTL_SEC`. |
-| Analyse | `app/processor.py`, `app/inference.py` | Qwen3-VL gets the image and a JSON-schema prompt (plus optional per-camera instructions). The answer is parsed and normalised, and `<think>` blocks and code fences are handled. |
-| Embed + store | `app/embeddings.py`, `app/store.py` | The analysis text is embedded and indexed with `dense_vector` (cosine), `geo_point` and the timestamp. The vector size is detected automatically. |
-| Publish | exchange `video.events` (topic) | Every result goes out with routing key `event.low / event.medium / event.high`. Other systems (SMS, email, VMS) can subscribe, e.g. bind a queue to `event.high`. |
-| Alert | GUI | Events with an anomaly or high risk become **open alerts**, with a pop-up and sound. The operator can **Acknowledge** or mark them as a **False alarm**, with a note. |
+| Add camera | GUI → `POST /api/cameras` | Saved in `data/app.db` with vertical and use cases. Location is set by clicking the map, and pins can be dragged. |
+| Capture | `app/capture.py` | One CPU thread per camera. **Files** are played in real time (one frame per interval, looping). **Live streams** are read continuously so the frame is never stale. Broken streams reconnect with back-off. Each snapshot carries the use cases due at that moment. |
+| Queue | `app/mq.py` | Snapshot → durable queue `video.snapshots`, capped at `QUEUE_SIZE` with **drop-head** (newest frames win); stale frames expire after `SNAPSHOT_TTL_SEC`. |
+| Analyse | `app/inference.py` | Qwen3-VL gets the image, a JSON-schema prompt with the scene fields and one line per use case, plus optional camera instructions. Answers are parsed, clamped to the scale, and `<think>` blocks / code fences are handled. |
+| Store | `app/processor.py`, `app/store.py` | Every snapshot → `va-metadata` (with vector). Each fired rule → `va-events`, linked both ways (`metadata_id` / `event_ids`). |
+| Publish | exchange `video.events` (topic) | Every event goes out with routing key `event.low / event.medium / event.high`. Other systems (SMS, email, VMS) can bind a queue, e.g. to `event.high`. |
+| Alert | GUI | New events pop up with sound. Operators mark them **True**, **False** or **Ignore**, with a note. |
 
-Failures (AI server down, bad answer) are stored as **failed events**, so they are counted in the KPIs and never block the queue.
+Failures (AI server down, bad answer) are stored in `va-metadata` as failed snapshots, so they are counted and never block the queue.
 
-## 4. Dashboard KPIs
+## 5. Dashboard KPIs
 
-Filters for time range (1h / 6h / 24h / 7d / 30d), camera, risk, and anomalies only. All numbers come from Elasticsearch aggregations.
+Filters: time range (1h / 6h / 24h / 7d / 30d), camera, risk, anomalies only. All numbers are Elasticsearch aggregations.
 
-* **Events analysed** and failed analyses
-* **Anomalies detected** and anomaly rate %
-* **High-risk events**
-* **Open alerts**, acknowledged, false alarms
-* **Mean time to acknowledge** (detection → operator action)
-* **Cameras online / total** and cameras with errors
-* **People per snapshot** (average and peak), **vehicles per snapshot** (average and peak)
-* **AI response time**
-* Charts: events over time with anomalies, risk breakdown, events by camera, occupancy trend, events by type (click to drill down in Ask AI), top tags, latest open alerts
-* Clicking a KPI or chart opens the matching events. **Export CSV** downloads the filtered events.
+* **Use case KPI cards** (from `va-metadata`): one per KPI use case: latest value, average, lowest/highest, number of
+  readings, threshold breaches, a trend line with the threshold, a bar per camera, and Qwen's latest reason.
+* Snapshots analysed and failed · events raised and event rate · high-severity events · new alerts and True / False / Ignore counts
+* Operator response time (detection → status) · cameras online · people and vehicles per snapshot · AI response time
+* Charts: events vs snapshots over time, severity, snapshots by camera (with / without events), occupancy trend,
+  events by use case (click to open them), top tags, latest new alerts. **Export CSV** downloads the filtered events.
 
 ## 5. Ask AI (questions in plain language)
 
-The **Ask AI** tab answers questions about the stored events:
+The **Ask AI** tab answers questions about both indices:
 
 | You ask | You get |
 |---|---|
-| Show me all the events today | Event snapshots (latest 24) + counts and most common event types |
-| Events report last week | Totals, a bar chart of events by type, a stacked chart per day by type, and the latest alert snapshots |
-| How many intrusions per camera in the last 7 days? | Bar chart per camera |
-| High-risk alerts at Main gate yesterday | Matching snapshots |
-| People count by hour today | Average and peak people per hour |
-| Person climbing the fence | Semantic (vector) search |
+| Show me all the events today | Event snapshots (latest 24) + counts and most common use cases |
+| Events report last week | Totals, a bar chart of events by use case, a stacked chart per day, and the latest alert snapshots |
+| How was park cleanliness this week? | Average / lowest / readings / breaches, an hourly chart with the threshold line, a bar per camera, and the snapshots that breached it |
+| Unattended bag events per camera this month | Bar chart per camera |
+| High-risk alerts at Main gate yesterday | Matching event snapshots |
+| People count by hour today | Average and peak people per hour (from every snapshot) |
+| Person with a red backpack | Forensic search over every snapshot in `va-metadata`, events or not |
 
 Click a bar in a report chart to drill into those events. Follow-up questions ("only high risk", "and yesterday?") use the previous question as context.
 
 **How it works (and why it is safe):** Qwen only turns the question into a small JSON *query plan*
-(period, camera, event type, risk, grouping…). The app checks every value against a fixed list, then runs the query itself
-against Elasticsearch. The model never writes database queries, so it can't delete or change data. If the AI server is
-unreachable, a keyword parser takes over (the answer then says "Understood by keyword rules").
+(period, camera, use case, KPI, risk, grouping, search text…). The app checks every value against fixed lists and the
+current use cases, then runs the query itself. The model never writes database queries, so it can't delete or change data.
+If the AI server is unreachable, a keyword parser takes over (the answer then says "Understood by keyword rules").
 
-Every analysed snapshot now also gets a fixed **event type** (normal, intrusion, fire_smoke, crowding, fall, fight,
-abandoned_object, ppe_violation, vehicle_violation, loitering, traffic, other), so reports and charts group cleanly.
-
-**Demo history:** to show "last week" reports on a fresh install, seed past events (uses your cameras and their video frames):
+**Demo history:** to show "last week" reports on a fresh install, seed past snapshots and events (uses your cameras, their use cases and their video frames):
 ```bash
 docker compose exec app python tools/seed_history.py --days 14 --per-day 120
-docker compose exec app python tools/seed_history.py --clear      # remove seeded events later
+docker compose exec app python tools/seed_history.py --clear      # remove seeded data from both indices
 ```
 With `STORE_BACKEND=memory`, stop the app before seeding.
 
@@ -162,10 +191,11 @@ All settings are environment variables. See `.env.example` for the full list. Ke
 | `EMBED_BASE_URL`, `EMBED_MODEL` | same server / `Qwen/Qwen3-Embedding-0.6B` | Embeddings (`EMBED_PROVIDER=none` disables them) |
 | `RABBITMQ_URL` | set by compose | Broker connection |
 | `QUEUE_BACKEND` | `rabbitmq` | `local` = in-process queue, no broker |
-| `ES_URL`, `ES_INDEX` | set by compose / `video-analytics` | Elasticsearch |
+| `ES_URL` | set by compose | Elasticsearch |
+| `ES_METADATA_INDEX`, `ES_EVENTS_INDEX` | `va-metadata`, `va-events` | Index for every snapshot / index for events |
 | `STORE_BACKEND` | `elasticsearch` | `memory` = demo without Elasticsearch (single process only) |
 | `SNAPSHOT_RETENTION_DAYS` | `7` | Snapshot images are deleted after this (0 = keep) |
-| `EVENT_RETENTION_DAYS` | `0` | Elasticsearch events are deleted after this (0 = keep) |
+| `EVENT_RETENTION_DAYS` | `0` | Metadata and events older than this are deleted (0 = keep) |
 | `MAP_TILE_URL` | OpenStreetMap | Street map tiles; point at a local tile server for offline sites |
 | `MAP_SATELLITE_URL` | Esri World Imagery | Satellite tiles for the Live map (empty = street map only) |
 | `APP_TIMEZONE` | `Asia/Dubai` | Timezone for "today" / "last week" in Ask AI (the browser's timezone is used when sent) |
@@ -192,14 +222,22 @@ Tests: `pip install pytest && pytest -q`
 | PATCH/DELETE | `/api/cameras/{id}` | Edit / delete |
 | POST | `/api/cameras/{id}/start`, `/stop` | Control capture |
 | POST | `/api/uploads` | Upload a video file |
+| GET/POST | `/api/verticals`, PATCH/DELETE `/api/verticals/{id}` | Verticals |
+| GET/POST | `/api/use-cases`, PATCH/DELETE `/api/use-cases/{id}` | Use case library (`?vertical_id=`) |
+| POST | `/api/use-cases/{id}/test?camera_id=` | Run one use case on a camera's current frame |
+| POST | `/api/cameras/{id}/suggest` | Ask Qwen for vertical / use case suggestions |
+| GET | `/api/suggestions?camera_id=` | Pending suggestions |
+| POST | `/api/suggestions/{id}/accept`, `/reject` | Approve or reject a suggestion |
+| GET | `/api/snapshots`, `/api/snapshots/{id}` | Every analysed snapshot (`with_events`, `failed_only`, `use_case`, `q`) with its use case answers |
+| GET | `/api/kpi-scores?range=7d&camera_id=&group=` | Use case KPI cards (aggregated from `va-metadata`) |
 | GET | `/api/events` | Latest events. Filters: camera_id, event_type, status, group (comma-separated lists; `status=alerts` = every alert status), risk_level, min_people, q, range (30m, 1h, 6h, 24h, 7d, 30d) |
-| GET | `/api/events/{id}` | Event detail including the raw model answer |
+| GET | `/api/events/{id}` | Event detail including its snapshot metadata and the raw model answer |
 | POST | `/api/events/{id}/ack` | `{"status": "acknowledged" (True) \| "false_alarm" \| "ignored" \| "open" (New), "note": "..."}` |
 | POST | `/api/events/bulk-ack` | Same, for many events: `{"ids": [...], "status": "ignored"}` |
 | GET | `/api/events/status-counts` | Counts per status for the Live buttons (same filters as `/api/events`) |
 | GET | `/api/camera-groups` | Camera groups |
 | GET | `/api/alerts` | Open alerts |
-| GET | `/api/search?q=...` | Hybrid semantic (kNN) + keyword search |
+| GET | `/api/search?q=...` | Hybrid semantic (kNN) + keyword search over every snapshot |
 | GET | `/api/kpis?range=24h` | Dashboard KPIs and chart data |
 | GET | `/api/events/export.csv` | CSV export |
 | POST | `/api/assistant` | Ask AI: `{"question": "Events report last week", "tz": "Asia/Dubai"}` |
@@ -212,12 +250,14 @@ app/
   main.py         REST API + serves the GUI
   capture.py      CPU snapshot workers (file / RTSP / HTTP / webcam)
   mq.py           RabbitMQ publisher/consumers (or local queue)
-  processor.py    snapshot → Qwen3-VL → embedding → Elasticsearch → event
+  library.py      starting verticals and use cases
+  profiling.py    Qwen scene profiling → suggestions → accept
+  processor.py    snapshot → Qwen3-VL → va-metadata → rules → va-events
   assistant.py    Ask AI: question → Qwen query plan → validated query → answer + charts
   nlq.py          query-plan format, validation, keyword fallback
   inference.py    Qwen3-VL prompt + JSON parsing
   embeddings.py   embedding client
-  store.py        Elasticsearch store (+ in-memory demo store), KPI aggregations
+  store.py        Elasticsearch stores for both indices (+ in-memory demo store), KPI aggregations
   manager.py      camera workers, consumers, retention
   worker.py       standalone inference worker
   db.py, models.py, config.py
@@ -233,4 +273,5 @@ tests/            unit tests
 * The GUI shows the latest snapshot, not a live video stream.
 * Webcams inside Docker need the `devices:` line in `docker-compose.yml`.
 * The mock AI server answers Ask AI with keyword rules and does not use the previous question for follow-ups; the real Qwen does.
+* Use case answers are only as good as the model: test new use cases with **Test** on a few cameras before relying on them, and tune `min_confidence` / thresholds.
 * Possible additions: motion check to skip unchanged frames, alert delivery (email / Telegram / WhatsApp) from the `video.events` exchange, map area filters, per-camera schedules.

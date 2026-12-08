@@ -11,32 +11,40 @@ os.environ["AI_BASE_URL"] = "http://127.0.0.1:9/v1"  # nothing listens here -> f
 from app import assistant, nlq  # noqa: E402
 from app.store import ElasticStore  # noqa: E402
 
-CAMS = ["Main gate", "Parking B2", "Warehouse dock"]
+from app.library import USE_CASES  # noqa: E402
+
+CAMS = ["Main gate", "Parking B2", "Warehouse dock", "Central Park"]
+UCS = [{"id": u["id"], "name": u["name"], "kind": u["kind"], "vertical_id": u["vertical_id"]} for u in USE_CASES]
 
 
 def test_validate_rejects_unknown_values():
     p = nlq.validate_plan({"action": "drop_index", "period": "forever", "risk_level": "extreme",
-                           "event_type": "aliens", "camera": "parking", "limit": 999}, CAMS)
+                           "event_type": "aliens", "kpi": "fire_smoke", "camera": "parking", "limit": 999}, CAMS, UCS)
+    assert p["kpi"] is None  # fire_smoke is an event use case, not a KPI
     assert p["action"] == "list_events" and p["period"] == "today"
     assert p["risk_level"] is None and p["event_type"] is None
     assert p["camera"] == "Parking B2" and p["limit"] == 60
 
 
 def test_rules_user_examples():
-    p = nlq.validate_plan(nlq.rule_plan("Show me all the events today", CAMS), CAMS)
+    p = nlq.validate_plan(nlq.rule_plan("Show me all the events today", CAMS, UCS), CAMS, UCS)
     assert p["action"] == "list_events" and p["period"] == "today"
-    p = nlq.validate_plan(nlq.rule_plan("show all events report last week", CAMS), CAMS)
+    p = nlq.validate_plan(nlq.rule_plan("show all events report last week", CAMS, UCS), CAMS, UCS)
     assert p["action"] == "report" and p["period"] == "last_week" and p["group_by"] == "event_type"
-    p = nlq.validate_plan(nlq.rule_plan("high risk alerts at Main gate yesterday", CAMS), CAMS)
+    p = nlq.validate_plan(nlq.rule_plan("high risk alerts at Main gate yesterday", CAMS, UCS), CAMS, UCS)
     assert p == {**p, "camera": "Main gate", "risk_level": "high", "anomaly_only": True, "period": "yesterday"}
-    p = nlq.validate_plan(nlq.rule_plan("how many intrusions per camera this month", CAMS), CAMS)
-    assert (p["action"], p["event_type"], p["group_by"], p["period"]) == ("report", "intrusion", "camera", "this_month")
-    p = nlq.validate_plan(nlq.rule_plan("people count by hour today", CAMS), CAMS)
+    p = nlq.validate_plan(nlq.rule_plan("how many unattended bag events per camera this month", CAMS, UCS), CAMS, UCS)
+    assert (p["action"], p["event_type"], p["group_by"], p["period"]) == ("report", "unattended_bag", "camera", "this_month")
+    p = nlq.validate_plan(nlq.rule_plan("how clean was Central Park this week", CAMS, UCS), CAMS, UCS)
+    assert (p["action"], p["kpi"], p["metric"], p["camera"]) == ("report", "park_cleanliness", "kpi", "Central Park")
+    p = nlq.validate_plan(nlq.rule_plan("person with a red backpack near the gate", CAMS, UCS), CAMS, UCS)
+    assert p["action"] == "list_events" and "backpack" in (p["text"] or "")
+    p = nlq.validate_plan(nlq.rule_plan("people count by hour today", CAMS, UCS), CAMS, UCS)
     assert (p["metric"], p["group_by"]) == ("people", "hour")
 
 
 def test_camera_name_not_mistaken_for_event_type():
-    p = nlq.validate_plan(nlq.rule_plan("events at Parking B2 today", CAMS), CAMS)
+    p = nlq.validate_plan(nlq.rule_plan("events at Parking B2 today", CAMS, UCS), CAMS, UCS)
     assert p["camera"] == "Parking B2" and p["event_type"] is None
 
 
@@ -46,7 +54,7 @@ def test_extract_json_handles_fences_and_think():
 
 
 def test_planner_falls_back_to_rules_when_ai_down():
-    plan, source = assistant.make_plan("events report last week", CAMS, "Asia/Dubai", None)
+    plan, source = assistant.make_plan("events report last week", CAMS, "Asia/Dubai", None, UCS)
     assert source == "rules" and plan["action"] == "report" and plan["period"] == "last_week"
 
 
@@ -57,7 +65,7 @@ def test_last_week_is_previous_monday_to_sunday():
 
 
 def test_custom_period():
-    p = nlq.validate_plan({"action": "report", "period": "custom", "start": "2026-11-01", "end": "2026-11-03"}, CAMS)
+    p = nlq.validate_plan({"action": "report", "period": "custom", "start": "2026-11-01", "end": "2026-11-03"}, CAMS, UCS)
     start, end, _ = assistant.resolve_period(p, "Asia/Dubai")
     assert (end - start).days == 3
 
@@ -69,7 +77,7 @@ class _Idx:
     def get_mapping(self, index):
         return {index: {"mappings": {"properties": {"summary": {}}}}}
 
-    def put_mapping(self, index, properties):
+    def put_mapping(self, index, properties, **kw):
         pass
 
 

@@ -28,11 +28,9 @@ Look at the image carefully and reply with ONLY a JSON object (no markdown, no e
   "anomalies": ["anything unusual or safety related, e.g. fire, smoke, fall, fight, intrusion, blocked exit, abandoned bag"],
   "anomaly_detected": false,
   "risk_level": "low",
-  "event_types": ["normal"],
   "tags": ["short keywords useful for search"]
 }
-Rules: count only what is clearly visible; use [] when nothing applies; risk_level is one of low, medium, high.
-event_types: pick one or more ONLY from this list: {event_types}. Use "normal" when nothing notable happens."""
+Rules: count only what is clearly visible; use [] when nothing applies; risk_level is one of low, medium, high."""
 
 RISK_LEVELS = {"low", "medium", "high"}
 
@@ -72,17 +70,86 @@ def normalise_event_types(values, anomalies: list[str]) -> list[str]:
     return out
 
 
-def build_prompt(camera: dict, timestamp: str) -> str:
-    prompt = (DEFAULT_PROMPT.replace("{camera_name}", camera.get("name", "")).replace("{timestamp}", timestamp)
-              .replace("{event_types}", ", ".join(EVENT_TYPES)))
+def build_prompt(camera: dict, timestamp: str, use_cases: list[dict] | None = None) -> str:
+    prompt = DEFAULT_PROMPT.replace("{camera_name}", camera.get("name", "")).replace("{timestamp}", timestamp)
     extra = (camera.get("prompt") or "").strip()
     if extra:
         prompt += f"\n\nAdditional instructions from the operator (answer them inside the same JSON, in summary/anomalies/tags):\n{extra}"
+    if use_cases:
+        prompt += USE_CASE_HEAD + "\n".join(_uc_line(u) for u in use_cases)
     return prompt
 
 
-def analyze(jpeg: bytes, camera: dict, timestamp: str) -> tuple[dict, str]:
-    """Returns (normalised analysis dict, raw model text)."""
+USE_CASE_HEAD = """
+
+USE CASES - also answer every use case below. Add a "use_cases" object to the same JSON, keyed by the use case id:
+- [detection] -> {"detected": true or false, "confidence": 0.0-1.0, "reason": "<one short sentence>"}
+- [measure]   -> {"score": <number within the given range>, "reason": "<one short sentence>"}
+Judge only what is visible in this image; the reason must describe what you see.
+"""
+
+
+def _num(v) -> str:
+    v = float(v)
+    return str(int(v)) if v.is_integer() else str(v)
+
+
+def _uc_line(u: dict) -> str:
+    if u["kind"] == "event":
+        return f'- "{u["id"]}" [detection]: {u["question"]}'
+    unit = f' {u["unit"]}' if u.get("unit") else ""
+    best = ""
+    if u.get("alert_threshold") is not None:  # only rated KPIs have a "good" end; counts are neutral
+        best = f', {_num(u["scale_max"] if u.get("higher_is_better", True) else u["scale_min"])} = best'
+    return f'- "{u["id"]}" [measure from {_num(u["scale_min"])} to {_num(u["scale_max"])}{unit}{best}]: {u["question"]}'
+
+
+def _as_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v > 0
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "yes", "1", "detected", "present")
+    return None
+
+
+def parse_use_cases(raw, use_cases: list[dict]) -> dict:
+    """{use case id: {kind, detected, confidence | score, reason}} for the use cases that were asked.
+    Detections need a yes/no; measures are clamped to the use case's scale."""
+    out = {}
+    if not isinstance(raw, dict) or not use_cases:
+        return out
+    lowered = {str(k).lower(): v for k, v in raw.items()}
+    for u in use_cases:
+        v = raw.get(u["id"], lowered.get(u["id"].lower(), lowered.get(u["name"].lower())))
+        if v is None:
+            continue
+        if not isinstance(v, dict):
+            v = {"detected": v} if u["kind"] == "event" else {"score": v}
+        reason = str(v.get("reason") or "").strip()[:500]
+        if u["kind"] == "event":
+            det = _as_bool(v.get("detected", v.get("answer")))
+            if det is None:
+                continue
+            try:
+                conf = float(v.get("confidence", 1.0 if det else 0.0))
+            except (TypeError, ValueError):
+                conf = 1.0 if det else 0.0
+            conf = conf / 100 if conf > 1 else conf
+            out[u["id"]] = {"kind": "event", "detected": det, "confidence": round(min(max(conf, 0.0), 1.0), 3), "reason": reason}
+        else:
+            try:
+                score = float(str(v.get("score", v.get("value"))).replace("%", "").split("/")[0])
+            except (TypeError, ValueError):
+                continue
+            lo, hi = float(u["scale_min"]), float(u["scale_max"])
+            out[u["id"]] = {"kind": "kpi", "score": round(min(max(score, lo), hi), 2), "reason": reason}
+    return out
+
+
+def analyze(jpeg: bytes, camera: dict, timestamp: str, use_cases: list[dict] | None = None) -> tuple[dict, str]:
+    """Returns (normalised analysis dict, raw model text). analysis["uc_results"] holds the use-case answers."""
     b64 = base64.b64encode(jpeg).decode()
     payload = {
         "model": settings.AI_MODEL,
@@ -90,10 +157,10 @@ def analyze(jpeg: bytes, camera: dict, timestamp: str) -> tuple[dict, str]:
             "role": "user",
             "content": [
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                {"type": "text", "text": build_prompt(camera, timestamp)},
+                {"type": "text", "text": build_prompt(camera, timestamp, use_cases)},
             ],
         }],
-        "max_tokens": settings.AI_MAX_TOKENS,
+        "max_tokens": settings.AI_MAX_TOKENS + 80 * len(use_cases or []),
         "temperature": settings.AI_TEMPERATURE,
     }
     headers = {"Authorization": f"Bearer {settings.AI_API_KEY}"}
@@ -101,7 +168,9 @@ def analyze(jpeg: bytes, camera: dict, timestamp: str) -> tuple[dict, str]:
     if r.status_code >= 400:
         raise RuntimeError(f"AI server returned {r.status_code}: {r.text[:300]}")
     text = r.json()["choices"][0]["message"].get("content") or ""
-    return parse_analysis(text), text
+    analysis = parse_analysis(text)
+    analysis["uc_results"] = parse_use_cases(analysis.pop("_uc_raw", None), use_cases or [])
+    return analysis, text
 
 
 def parse_analysis(text: str) -> dict:
@@ -117,7 +186,9 @@ def parse_analysis(text: str) -> dict:
             data = None
     if not isinstance(data, dict):
         return {"summary": cleaned[:2000], "parse_error": True, **_empty()}
-    return _normalise(data)
+    out = _normalise(data)
+    out["_uc_raw"] = data.get("use_cases")
+    return out
 
 
 def _empty() -> dict:
