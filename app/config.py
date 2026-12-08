@@ -68,6 +68,12 @@ class Settings:
     MAP_ZOOM = int(os.getenv("MAP_ZOOM", "11"))
 
     # Timezone used when the GUI does not send one ("today", "last week" in Ask AI)
+    # live view (MJPEG in the browser)
+    LIVE_FPS = int(os.getenv("LIVE_FPS", "8"))
+    LIVE_MAX_WIDTH = int(os.getenv("LIVE_MAX_WIDTH", "960"))
+    LIVE_MAX_STREAMS = int(os.getenv("LIVE_MAX_STREAMS", "8"))
+    LIVE_MAX_SEC = int(os.getenv("LIVE_MAX_SEC", "900"))
+
     APP_TIMEZONE = os.getenv("APP_TIMEZONE", "Asia/Dubai")
     # Ask AI: let Qwen write a short insight under each answer (adds one more model call)
     ASSISTANT_LLM_SUMMARY = _bool("ASSISTANT_LLM_SUMMARY", True)

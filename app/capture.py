@@ -26,6 +26,26 @@ log = logging.getLogger("capture")
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 
+def open_source(cam: dict) -> cv2.VideoCapture:
+    """Open a camera source with OpenCV (used by the capture worker and the live view)."""
+    src, kind = cam["source"].strip(), cam["source_type"]
+    if kind == "webcam":
+        cap = cv2.VideoCapture(int(src) if src.isdigit() else src)
+    elif kind == "file":
+        if not os.path.isfile(src):
+            raise RuntimeError(f"Video file not found: {src}")
+        cap = cv2.VideoCapture(src)
+    else:  # rtsp / http(s) streams
+        cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open source: {src}")
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+        pass
+    return cap
+
+
 class Snapshot(dict):
     """camera, jpeg (bytes), path, rel_path, timestamp, video_position_sec, use_cases (due on this snapshot)"""
 
@@ -37,6 +57,12 @@ class CameraWorker(threading.Thread):
         self.on_snapshot = on_snapshot
         self._stop_event = threading.Event()
         self._uc_last: dict[str, float] = {}  # use case id -> monotonic time it was last asked
+        # live view: while someone watches, live sources keep their newest decoded frame here
+        # (one connection to the camera serves both snapshots and viewers)
+        self.live_viewers = 0
+        self.preview = None
+        self.preview_seq = 0
+        self._preview_at = 0.0
         self.status = {
             "state": "starting",
             "snapshots": 0,
@@ -79,22 +105,7 @@ class CameraWorker(threading.Thread):
         self.status["state"] = "stopped"
 
     def _open(self) -> cv2.VideoCapture:
-        src, kind = self.cam["source"].strip(), self.cam["source_type"]
-        if kind == "webcam":
-            cap = cv2.VideoCapture(int(src) if src.isdigit() else src)
-        elif kind == "file":
-            if not os.path.isfile(src):
-                raise RuntimeError(f"Video file not found: {src}")
-            cap = cv2.VideoCapture(src)
-        else:  # rtsp / http(s) streams
-            cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
-        if not cap.isOpened():
-            raise RuntimeError(f"Could not open source: {src}")
-        try:
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
-        return cap
+        return open_source(self.cam)
 
     def _run_file(self, cap: cv2.VideoCapture):
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
@@ -128,11 +139,17 @@ class CameraWorker(threading.Thread):
                 continue
             failures = 0
             now = time.monotonic()
-            if now >= next_at:
-                ok, frame = cap.retrieve()
+            snap_due = now >= next_at
+            preview_due = self.live_viewers > 0 and now - self._preview_at >= 1.0 / max(1, settings.LIVE_FPS)
+            if snap_due or preview_due:
+                ok, frame = cap.retrieve()  # decoding costs CPU, so only when a snapshot or a viewer needs it
                 if ok and frame is not None:
-                    self._emit(frame)
-                    next_at = now + float(self.cam["interval_sec"])
+                    if preview_due:
+                        self.preview, self._preview_at = frame, now
+                        self.preview_seq += 1
+                    if snap_due:
+                        self._emit(frame)
+                        next_at = now + float(self.cam["interval_sec"])
 
     # ------------------------------------------------------------------ helpers
     def _emit(self, frame, video_position_sec: float | None = None):

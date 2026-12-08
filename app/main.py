@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assistant, db, embeddings, inference, profiling
+from . import assistant, db, embeddings, inference, live, profiling
 from .config import settings
 from .manager import manager
 from .models import CameraIn, CameraUpdate, UseCaseIn, UseCaseUpdate, VerticalIn, VerticalUpdate
@@ -148,6 +148,19 @@ def delete_camera(cam_id: str):
     manager.stop_camera(cam_id)
     if not db.delete_camera(cam_id):
         raise HTTPException(404, "Camera not found")
+
+
+@app.get("/api/cameras/{cam_id}/live.mjpg")
+def live_view(cam_id: str):
+    """Live MJPEG stream for the browser (<img src=...>)."""
+    cam = db.get_camera(cam_id)
+    if not cam:
+        raise HTTPException(404, "Camera not found")
+    if not live.acquire_slot():
+        raise HTTPException(429, f"Too many live views open (LIVE_MAX_STREAMS={settings.LIVE_MAX_STREAMS})")
+    return StreamingResponse(live.stream(cam, manager.workers.get(cam_id)),
+                             media_type=f"multipart/x-mixed-replace; boundary={live.BOUNDARY}",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/cameras/{cam_id}/start")

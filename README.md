@@ -41,7 +41,8 @@ flowchart LR
 | Section | Tabs | What operators do there |
 |---|---|---|
 | **Live** | **Events** | Event panel (New / True / False / Ignore, filters for cameras, event types, camera groups, time window, advanced filters, bulk select) beside a satellite map with live camera pins |
-| | **Cameras** | Add or edit cameras (source, interval, group, vertical, use cases, extra instructions), place them on the map, review Qwen's suggestions |
+| | | Every camera pin shows its name; click it for live video and the latest analysis |
+| | **Cameras** | **▶ Live** opens a large live view. Add or edit cameras (source, interval, group, vertical, use cases, extra instructions), place them on the map, review Qwen's suggestions |
 | **Investigation** | **Ask AI** · **Search** · **Snapshot history** | Questions in plain language, forensic search over every snapshot, all snapshots (or only those with events / failures) |
 | **Reports** | **Dashboard** | Use case KPI cards, event KPIs and charts, CSV export |
 | | **Use cases** | Add verticals; add, edit, disable or test use cases |
@@ -207,6 +208,8 @@ All settings are environment variables. See `.env.example` for the full list. Ke
 | `EVENT_RETENTION_DAYS` | `0` | Metadata and events older than this are deleted (0 = keep) |
 | `MAP_TILE_URL` | OpenStreetMap | Street map tiles; point at a local tile server for offline sites |
 | `MAP_SATELLITE_URL` | Esri World Imagery | Satellite tiles for the Live map (empty = street map only) |
+| `LIVE_FPS`, `LIVE_MAX_WIDTH` | `8`, `960` | Live view frame rate and width |
+| `LIVE_MAX_STREAMS`, `LIVE_MAX_SEC` | `8`, `900` | Live views open at once; each closes after this many seconds (reopen to continue) |
 | `APP_TIMEZONE` | `Asia/Dubai` | Timezone for "today" / "last week" in Ask AI (the browser's timezone is used when sent) |
 | `ASSISTANT_LLM_SUMMARY` | `true` | Qwen adds a short insight under report answers |
 
@@ -230,6 +233,7 @@ Tests: `pip install pytest && pytest -q`
 | GET/POST | `/api/cameras` | List / add cameras |
 | PATCH/DELETE | `/api/cameras/{id}` | Edit / delete |
 | POST | `/api/cameras/{id}/start`, `/stop` | Control capture |
+| GET | `/api/cameras/{id}/live.mjpg` | Live MJPEG stream (use as `<img src>`). RTSP / HTTP / webcam cameras that are running share the capture connection, so the camera sees no extra session |
 | POST | `/api/uploads` | Upload a video file |
 | GET/POST | `/api/verticals`, PATCH/DELETE `/api/verticals/{id}` | Verticals |
 | GET/POST | `/api/use-cases`, PATCH/DELETE `/api/use-cases/{id}` | Use case library (`?vertical_id=`) |
@@ -279,7 +283,7 @@ tests/            unit tests
 
 * No login. Add authentication (for example a reverse proxy with SSO) before exposing it on a network.
 * Elasticsearch runs without security in the compose file. Enable `xpack.security` and set `ES_USER` / `ES_PASSWORD` for production.
-* The GUI shows the latest snapshot, not a live video stream.
+* The live view is MJPEG at a few frames per second (no audio), meant for checking the scene, not a full VMS player.
 * Webcams inside Docker need the `devices:` line in `docker-compose.yml`.
 * The mock AI server answers Ask AI with keyword rules and does not use the previous question for follow-ups; the real Qwen does.
 * Use case answers are only as good as the model: test new use cases with **Test** on a few cameras before relying on them, and tune `min_confidence` / thresholds.

@@ -201,6 +201,7 @@ function renderCamList() {
       ${st.last_error ? `<div class="err">${esc(st.last_error)}</div>` : ""}
       <div class="actions">
         ${c.pending_suggestions ? `<button class="btn small sug-btn" data-act="suggest">✦ Review ${c.pending_suggestions} AI suggestion${c.pending_suggestions > 1 ? "s" : ""}</button>` : ""}
+        <button class="btn small" data-act="live">▶ Live</button>
         <button class="btn small" data-act="locate">Locate</button>
         <button class="btn small" data-act="edit">Edit</button>
         ${c.enabled ? '<button class="btn small" data-act="stop">Stop</button>' : '<button class="btn small good" data-act="start">Start</button>'}
@@ -220,6 +221,7 @@ $("#cam-list").addEventListener("click", async (e) => {
     if (act === "locate") { state.map.setView([cam.lat, cam.lng], 16); state.markers[id]?.openPopup(); }
     if (act === "edit") editCamera(cam);
     if (act === "suggest") return openSuggestions(id);
+    if (act === "live") return openLive(id);
     if (act === "start") await api(`/api/cameras/${id}/start`, { method: "POST" });
     if (act === "stop") await api(`/api/cameras/${id}/stop`, { method: "POST" });
     if (act === "events") { liveShowCamera(id); }
@@ -256,6 +258,38 @@ function setFormLocation(lat, lng) {
   if (!isNaN(lat) && !isNaN(lng)) setFormLocation(lat, lng);
 }));
 
+/* ---------------------------------------------------------------- live view + map labels */
+const liveUrl = (id) => `/api/cameras/${encodeURIComponent(id)}/live.mjpg?t=${Date.now()}`;
+function stopStreams(root) {  // an MJPEG <img> keeps downloading until its src is cleared
+  if (!root) return;
+  (root.matches?.("img.live-stream") ? [root] : [...(root.querySelectorAll?.("img.live-stream") || [])])
+    .forEach((i) => { i.removeAttribute("src"); i.src = "data:,"; });
+}
+function liveImg(id, cls = "") {
+  return `<div class="live-wrap ${cls}"><img class="live-stream" src="${liveUrl(id)}" alt="live video"
+    onerror="this.closest('.live-wrap').classList.add('failed')"><span class="live-badge">● LIVE</span>
+    <div class="live-fail">Live video unavailable (camera stopped, unreachable, or too many viewers).</div></div>`;
+}
+function openLive(id) {
+  const cam = state.cameras.find((c) => c.id === id);
+  if (!cam) return;
+  const st = cam.status || {};
+  $("#modal-body").innerHTML = `<h3 style="margin-top:0">${esc(cam.name)} <span class="muted small">${esc(TYPE_LABEL[cam.source_type] || "")} · ${esc(st.state || "stopped")}${st.resolution ? " · " + esc(st.resolution) : ""}</span></h3>
+    ${liveImg(id, "big")}
+    <div class="muted small" style="margin-top:8px">${(cam.use_case_ids || []).map((u) => esc(ucName(u))).join(" · ") || "No use cases"} · snapshot every ${fmtNum(cam.interval_sec)} s · last ${ago(st.last_snapshot_at)}</div>
+    <div class="acts" style="margin-top:10px;display:flex;gap:6px"><button class="btn small" onclick="liveShowCamera('${esc(id)}');$('#modal').hidden=true">Events</button>
+    ${st.last_snapshot_url ? `<a class="btn small ghost" href="${esc(st.last_snapshot_url)}" target="_blank">Last snapshot</a>` : ""}</div>`;
+  $("#modal").hidden = false;
+}
+window.openLive = openLive;
+new MutationObserver(() => { if ($("#modal").hidden) stopStreams($("#modal-body")); }).observe($("#modal"), { attributes: true, attributeFilter: ["hidden"] });
+new MutationObserver((ms) => ms.forEach((m) => m.removedNodes.forEach(stopStreams))).observe($("#modal-body"), { childList: true, subtree: true });
+function labelMarker(m, cam) {  // camera name shown permanently above the pin
+  if (!m.getTooltip()) m.bindTooltip(esc(cam.name), { permanent: true, direction: "top", offset: [0, -14], className: "cam-label" });
+  else if (m._label !== cam.name) m.setTooltipContent(esc(cam.name));
+  m._label = cam.name;
+}
+
 function pinIcon(cam, hasAlert) {
   const color = STATE_COLORS[cam.status?.state] || STATE_COLORS.stopped;
   return L.divIcon({ className: "", iconSize: [22, 22], iconAnchor: [11, 11],
@@ -271,8 +305,9 @@ function renderMarkers() {
     let m = state.markers[cam.id];
     if (!m) {
       m = L.marker([cam.lat, cam.lng], { draggable: true, icon: pinIcon(cam, alertCams.has(cam.id)) }).addTo(state.map);
-      m.bindPopup("", { minWidth: 270 });
+      m.bindPopup("", { minWidth: 320, maxWidth: 340 });
       m.on("popupopen", () => fillPopup(cam.id));
+      m.on("popupclose", (e) => stopStreams(e.popup.getElement()));
       m.on("dragstart", () => (m._dragging = true));
       m.on("dragend", async () => {
         m._dragging = false;
@@ -290,6 +325,7 @@ function renderMarkers() {
     }
     const sig = `${cam.status?.state}|${alertCams.has(cam.id)}|${cam.name}`;
     if (m._sig !== sig) { m._sig = sig; m.setIcon(pinIcon(cam, alertCams.has(cam.id))); }
+    labelMarker(m, cam);
   });
   if (!state.fitted && state.cameras.length) {
     state.fitted = true;
@@ -302,17 +338,17 @@ async function fillPopup(camId) {
   const m = state.markers[camId];
   if (!cam || !m) return;
   const st = cam.status || {};
-  let html = `<div class="popup"><b>${esc(cam.name)}</b> <span class="muted small">${esc(st.state || "stopped")} · last ${ago(st.last_snapshot_at)}</span>`;
-  if (st.last_snapshot_url) html += `<img src="${esc(st.last_snapshot_url)}" alt="latest snapshot">`;
-  m.setPopupContent(html + '<div class="sum muted">Loading latest analysis…</div></div>');
+  // built once: replacing the popup content would restart the live stream
+  m.setPopupContent(`<div class="popup"><div class="ptitle"><b>${esc(cam.name)}</b> <span class="muted small">${esc(st.state || "stopped")} · last ${ago(st.last_snapshot_at)}</span></div>
+    ${liveImg(camId)}<div class="pbody"><div class="sum muted">Loading latest analysis…</div></div>
+    <div class="acts"><button class="btn small" onclick="openLive('${esc(camId)}')">⛶ Bigger</button></div></div>`);
+  const body = () => m.getPopup()?.getElement()?.querySelector(".pbody");
   try {
-    const [ev] = await api(`/api/events?camera_id=${encodeURIComponent(camId)}&limit=1`);
-    const sum = ev ? `<div class="sum">${esc(ev.summary || ev.error || "")}</div><div class="chips" style="margin-top:6px">${riskChip(ev)}${countChips(ev)}</div>
-      <button class="btn small" style="margin-top:8px" onclick="openEvent('${esc(ev.id)}')">Details</button>` : '<div class="sum muted">No analysis yet.</div>';
-    m.setPopupContent(html + sum + "</div>");
-  } catch (_) {
-    m.setPopupContent(html + "</div>");
-  }
+    const [snap] = await api(`/api/snapshots?camera_id=${encodeURIComponent(camId)}&limit=1`);
+    const b = body();
+    if (b) b.innerHTML = snap ? `<div class="sum">${esc(snap.summary || snap.error || "")}</div><div class="chips" style="margin-top:6px">${countChips(snap)}</div>
+      <button class="btn small ghost" style="margin-top:6px" onclick="openSnapshot('${esc(snap.id)}')">Latest analysis</button>` : '<div class="sum muted">No analysis yet.</div>';
+  } catch (_) { const b = body(); if (b) b.innerHTML = ""; }
 }
 
 /* ================================================================ camera form */
@@ -1167,6 +1203,7 @@ const live = {
 function initLiveMap(cfg) {
   const m = (cfg && cfg.map) || { tile_url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution: "&copy; OpenStreetMap contributors", center: [25.2048, 55.2708], zoom: 11 };
   live.map = L.map("live-map", { zoomControl: false, worldCopyJump: true }).setView(m.center, m.zoom);
+  live.map.on("popupclose", (e) => stopStreams(e.popup.getElement()));
   live.base.street = L.tileLayer(m.tile_url, { maxZoom: 19, attribution: m.attribution });
   if (m.satellite_url) live.base.sat = L.tileLayer(m.satellite_url, { maxZoom: 19, attribution: m.satellite_attribution });
   live.onSat = !!live.base.sat;
@@ -1412,7 +1449,7 @@ function focusLiveEvent(id) {
     ${ev.snapshot_url ? `<img src="${esc(ev.snapshot_url)}" alt="">` : ""}
     <div class="sum">${esc(ev.reason || ev.summary || "")}</div>
     <div class="chips" style="margin-top:6px">${riskChip(ev)}${countChips(ev)}${STATUS_LABEL[ev.status] ? `<span class="chip st-${esc(ev.status)}">${STATUS_LABEL[ev.status]}</span>` : ""}</div>
-    <div class="acts">${ev.status === "open" ? statusButtons(ev.id, false) : ""}<button class="btn small ghost" onclick="openEvent('${esc(ev.id)}')">Details</button></div></div>`;
+    <div class="acts">${ev.status === "open" ? statusButtons(ev.id, false) : ""}<button class="btn small ghost" onclick="openEvent('${esc(ev.id)}')">Details</button><button class="btn small ghost" onclick="openLive('${esc(ev.camera_id)}')">▶ Live</button></div></div>`;
   L.popup({ maxWidth: 340, offset: [0, -10], autoPanPadding: [40, 40] }).setLatLng(ll).setContent(html).openOn(live.map);
 }
 
@@ -1436,8 +1473,9 @@ function renderLiveMarkers() {
       m.on("click", () => {
         const latest = live.events.find((e) => e.camera_id === cam.id);
         if (latest) focusLiveEvent(latest.id);
-        else L.popup({ offset: [0, -10] }).setLatLng(m.getLatLng()).setContent(`<div class="popup"><b>${esc(cam.name)}</b><div class="sum muted">No events for these filters.</div>
-          <div class="acts"><button class="btn small" onclick="liveShowCamera('${esc(cam.id)}')">Show all snapshots</button></div></div>`).openOn(live.map);
+        else L.popup({ offset: [0, -10], minWidth: 320, maxWidth: 340 }).setLatLng(m.getLatLng()).setContent(`<div class="popup"><div class="ptitle"><b>${esc(cam.name)}</b></div>
+          ${liveImg(cam.id)}<div class="sum muted">No events for these filters.</div>
+          <div class="acts"><button class="btn small" onclick="openLive('${esc(cam.id)}')">⛶ Bigger</button><button class="btn small" onclick="liveShowCamera('${esc(cam.id)}')">Show all snapshots</button></div></div>`).openOn(live.map);
       });
       live.markers[cam.id] = m;
     } else {
@@ -1446,6 +1484,7 @@ function renderLiveMarkers() {
     }
     const sig = `${cam.status?.state}|${info.n}|${info.open > 0}|${focusCam === cam.id}`;
     if (m._sig !== sig) { m._sig = sig; m.setIcon(livePin(cam, info.n, info.open > 0, focusCam === cam.id)); }
+    labelMarker(m, cam);
   });
   fitLiveCameras(false);
 }
