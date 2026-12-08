@@ -19,7 +19,7 @@ Captured at (UTC): {timestamp}
 
 Look at the image carefully and reply with ONLY a JSON object (no markdown, no extra text) using exactly this schema:
 {
-  "summary": "one or two sentences describing the scene and what is happening",
+  "summary": "detailed scene description for later forensic search, 3 to 5 sentences: the place and its condition (clean, littered, wet, damaged, crowded), lighting and weather, every clearly visible person (approximate age, gender, clothing and colours, what they carry, what they are doing), vehicles (type, colour, make and plate if readable) and notable objects",
   "scene_type": "e.g. parking lot, street, office, warehouse, retail store",
   "people_count": 0,
   "vehicle_count": 0,

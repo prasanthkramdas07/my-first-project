@@ -79,8 +79,13 @@ def _db() -> sqlite3.Connection:
         for stmt in LIBRARY_SCHEMA:
             _conn.execute(stmt)
         _conn.commit()
-        if not _conn.execute("SELECT 1 FROM verticals LIMIT 1").fetchone():
-            _seed_library(_conn)
+        fresh = not _conn.execute("SELECT 1 FROM verticals LIMIT 1").fetchone()
+        if not _conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'library_seeded'").fetchone():
+            _conn.execute("CREATE TABLE library_seeded (id TEXT PRIMARY KEY)")
+            if not fresh:  # existing install: what is already there counts as seeded (deleted items stay deleted)
+                _conn.execute("INSERT OR IGNORE INTO library_seeded SELECT 'v:' || id FROM verticals")
+                _conn.execute("INSERT OR IGNORE INTO library_seeded SELECT 'u:' || id FROM use_cases")
+        _seed_library(_conn)  # adds library items new in this version, never re-adds ones the operator deleted
     return _conn
 
 
@@ -140,10 +145,17 @@ def delete_camera(cam_id: str) -> bool:
 def _seed_library(conn: sqlite3.Connection):
     from .library import USE_CASES, VERTICALS
     now = time.time()
+    done = {r[0] for r in conn.execute("SELECT id FROM library_seeded")}
     for vid, name, desc in VERTICALS:
+        if "v:" + vid in done:
+            continue
         conn.execute("INSERT OR IGNORE INTO verticals (id, name, description, created_at) VALUES (?, ?, ?, ?)",
                      (vid, name, desc, now))
+        conn.execute("INSERT OR IGNORE INTO library_seeded VALUES (?)", ("v:" + vid,))
     for uc in USE_CASES:
+        if "u:" + uc["id"] in done:
+            continue
+        conn.execute("INSERT OR IGNORE INTO library_seeded VALUES (?)", ("u:" + uc["id"],))
         vals = _uc_values({**uc, "source": "library"})
         conn.execute(f"INSERT OR IGNORE INTO use_cases (id, {', '.join(vals)}, created_at) "
                      f"VALUES (?, {', '.join('?' * len(vals))}, ?)", [uc["id"], *vals.values(), now])

@@ -373,27 +373,30 @@ async function loadLibrary() {
 function ruleText(u) {
   if (u.kind === "event") return `detected, confidence ≥ ${Math.round((u.min_confidence ?? 0.6) * 100)}%`;
   const unit = u.unit ? ` ${u.unit}` : "";
-  if (u.alert_threshold == null) return `measure ${u.scale_min}–${u.scale_max}${unit}, no alert`;
+  if (u.alert_threshold == null) return `rating ${u.scale_min}–${u.scale_max}${unit}, saved in metadata only`;
   return `alert when ${u.higher_is_better ? "<" : ">"} ${u.alert_threshold}${unit} (scale ${u.scale_min}–${u.scale_max})`;
 }
 const everyText = (s) => (!s ? "every snapshot" : s < 60 ? `${s}s` : s % 3600 === 0 ? `${s / 3600} h` : `${Math.round(s / 60)} min`);
 
 /* ---------- camera form: vertical + use case picker */
 state.ucSelected = new Set();
+const KIND_LABEL = { event: "event", kpi: "rating" };
+const kindBadge = (k) => `<span class="kind ${k}">${KIND_LABEL[k] || k || ""}</span>`;
 function renderUcPicker() {
   const box = $("#f-uc-list");
   if (!box) return;
   const vert = $("#f-vertical").value, all = $("#f-uc-all").checked;
   const groups = {};
   lib.useCases.forEach((u) => {
-    const show = all || !vert || u.vertical_id === vert || state.ucSelected.has(u.id);
+    const show = all || !vert || u.vertical_id === vert || u.vertical_id === "general" || state.ucSelected.has(u.id);
     if (show) (groups[u.vertical_id || ""] = groups[u.vertical_id || ""] || []).push(u);
   });
   const vname = (id) => lib.verticals.find((v) => v.id === id)?.name || "Other";
-  const order = Object.keys(groups).sort((a, b) => (a === vert ? -1 : b === vert ? 1 : vname(a).localeCompare(vname(b))));
+  const rank = (id) => (id === vert ? 0 : id === "general" ? 1 : 2);
+  const order = Object.keys(groups).sort((a, b) => rank(a) - rank(b) || vname(a).localeCompare(vname(b)));
   box.innerHTML = order.map((vid) => `<div class="vh">${esc(vname(vid))}</div>` + groups[vid].map((u) =>
     `<label title="${esc(u.question)}"><input type="checkbox" value="${esc(u.id)}" ${state.ucSelected.has(u.id) ? "checked" : ""}>
-      ${esc(u.name)} <span class="kind ${u.kind}">${u.kind}</span>${u.enabled ? "" : ' <span class="muted small">(disabled)</span>'}</label>`).join("")).join("")
+      ${esc(u.name)} ${kindBadge(u.kind)}${u.enabled ? "" : ' <span class="muted small">(disabled)</span>'}</label>`).join("")).join("")
     || '<div class="muted small">No use cases in the library yet.</div>';
   $("#f-uc-count").textContent = state.ucSelected.size ? `(${state.ucSelected.size} selected)` : "";
 }
@@ -508,11 +511,11 @@ async function openSuggestions(camId) {
     if (s.kind === "vertical") title = `Vertical: ${s.vertical_name}`;
     else if (s.kind === "use_case") {
       const u = s.use_case || {};
-      title = `${u.name || s.value} <span class="kind ${u.kind}">${u.kind || ""}</span>`;
+      title = `${u.name || s.value} ${kindBadge(u.kind)}`;
       body = `<div class="q">${esc(u.question || "")}</div><div class="muted small">${esc(u.id ? ruleText(u) + " · " + everyText(u.interval_sec) : "")}</div>`;
     } else {
       const p = s.value;
-      title = `New: ${esc(p.name)} <span class="kind ${p.kind}">${p.kind}</span>`;
+      title = `New: ${esc(p.name)} ${kindBadge(p.kind)}`;
       body = `<div class="q">${esc(p.question)}</div>`;
     }
     return `<div class="sug" data-id="${esc(s.id)}"><div><div class="t">${title}</div>${body}
@@ -739,7 +742,7 @@ function renderLibrary() {
   $("#uc-title").textContent = sel === "__all" ? "All use cases" : sel === "__none" ? "Use cases without a vertical" : `${lib.verticals.find((v) => v.id === sel)?.name || sel} use cases`;
   $("#uc-rows").innerHTML = rows.length ? rows.map((u) => `<tr class="${u.enabled ? "" : "off"}">
       <td><b>${esc(u.name)}</b> ${u.source === "ai" ? '<span class="chip">✦ AI</span>' : ""}<div class="q">${esc(u.question)}</div></td>
-      <td><span class="kind ${u.kind}">${u.kind}</span><div class="muted small">${esc(u.severity)} severity</div></td>
+      <td>${kindBadge(u.kind)}<div class="muted small">${esc(u.severity)} severity</div></td>
       <td class="small">${esc(ruleText(u))}</td>
       <td class="small">${esc(everyText(u.interval_sec))}</td>
       <td class="small">${u.camera_count || 0}</td>
@@ -797,8 +800,8 @@ function openUseCaseForm(u) {
     <form id="ucf" class="form-grid" autocomplete="off">
       <label>Name<input id="ucf-name" required maxlength="80" value="${esc(v.name || "")}" placeholder="e.g. Park cleanliness"></label>
       <label>Vertical<select id="ucf-vertical">${opt("", "None", v.vertical_id || "")}${lib.verticals.map((x) => opt(x.id, x.name, v.vertical_id || "")).join("")}</select></label>
-      <label class="full">Question asked to Qwen on each snapshot<textarea id="ucf-q" rows="3" required minlength="5" placeholder="e.g. How clean is the park? 10 = spotless, 0 = very dirty.">${esc(v.question || "")}</textarea></label>
-      <label>Type<select id="ucf-kind">${opt("event", "Event · yes/no detection that raises an alert", v.kind)}${opt("kpi", "KPI · value measured over time", v.kind)}</select></label>
+      <label class="full">Prompt: the question Qwen answers about this camera view<textarea id="ucf-q" rows="3" required minlength="5" placeholder="e.g. How clean is the park? 10 = spotless, 0 = very dirty.">${esc(v.question || "")}</textarea></label>
+      <label>Type<select id="ucf-kind">${opt("event", "Event · yes/no question, raises an event when detected", v.kind)}${opt("kpi", "Rating · score saved in metadata for KPIs (optional alert threshold)", v.kind)}</select></label>
       <label>Severity of the event<select id="ucf-sev">${["low", "medium", "high"].map((x) => opt(x, x, v.severity)).join("")}</select></label>
       <label class="ev-only">Minimum confidence to raise an event (0–1)<input id="ucf-conf" type="number" min="0" max="1" step="0.05" value="${v.min_confidence ?? 0.6}"></label>
       <label class="kpi-only">Scale from<input id="ucf-min" type="number" step="any" value="${v.scale_min ?? 0}"></label>
@@ -1219,7 +1222,7 @@ const MULTI = {
   "dd-titles": () => {
     const used = new Set(state.cameras.flatMap((c) => c.use_case_ids || []));
     const list = lib.useCases.filter((u) => used.has(u.id) || live.types.has(u.id));
-    return [(list.length ? list : lib.useCases).map((u) => [u.id, `${u.name}${u.kind === "kpi" ? " (KPI)" : ""}`]), live.types];
+    return [(list.length ? list : lib.useCases).map((u) => [u.id, `${u.name}${u.kind === "kpi" ? " (rating)" : ""}`]), live.types];
   },
   "dd-groups": () => [live.groupList.map((g) => [g, g]), live.groups],
 };

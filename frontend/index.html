@@ -235,7 +235,7 @@
     </aside>
     <div class="card">
       <div class="row-between"><h3 id="uc-title">Use cases</h3><button class="btn small primary" id="uc-add">+ Add use case</button></div>
-      <div class="muted small" style="margin:-4px 0 10px">Event use cases raise an alert when detected. KPI use cases are measured on every snapshot (when due) and only raise an alert past their threshold.</div>
+      <div class="muted small" style="margin:-4px 0 10px">Each use case is a prompt Qwen answers about the camera view. <b>Event</b>: a yes/no question that raises an event when detected. <b>Rating</b>: a score saved in the metadata index for KPIs (raises an event only if you set an alert threshold). Every snapshot is saved in va-metadata with a detailed scene description for forensic search, even when nothing is detected.</div>
       <table class="uc-table"><thead><tr><th>Use case</th><th>Type</th><th>Rule</th><th>Every</th><th>Cameras</th><th></th></tr></thead>
         <tbody id="uc-rows"></tbody></table>
     </div>

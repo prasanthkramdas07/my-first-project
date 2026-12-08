@@ -13,6 +13,7 @@ interval_sec: how often the use case is asked per camera (0 = on every snapshot)
 """
 
 VERTICALS = [
+    ("general", "General (any scene)", "Questions that fit every camera, whatever it watches"),
     ("road", "Road", "Streets, highways, junctions, tunnels"),
     ("mall", "Mall", "Shopping malls, food courts, retail corridors"),
     ("airport", "Airport", "Terminals, check-in, security, gates, baggage halls"),
@@ -35,11 +36,19 @@ def _kpi(uid, vertical, name, question, lo=0, hi=10, unit=None, higher_is_better
 
 
 USE_CASES = [
+    # ---------------------------------------------------------------- general (any camera)
+    _event("abnormal_scene", "general", "Abnormal scene",
+           "Is there anything abnormal or dangerous in the scene (fire, smoke, accident, fight, person lying on the ground, "
+           "flooding, damage, crowd running)? Say what it is in the reason."),
+    _event("aggression", "general", "Aggression", "Is anyone acting aggressively (fighting, pushing, hitting, chasing or threatening someone)?"),
+    _event("trip_fall", "general", "Trip / fall", "Has anyone tripped or fallen, or is a person lying or sitting on the ground as if they fell?"),
     # ---------------------------------------------------------------- road
     _event("road_accident", "road", "Road accident", "Is there a traffic accident or collision (damaged or overturned vehicles, debris, people attending a crash)?"),
     _event("wrong_way_driving", "road", "Wrong-way driving", "Is any vehicle driving against the direction of the other traffic?"),
     _event("stalled_vehicle", "road", "Stalled vehicle", "Is a vehicle stopped where it should not be (live lane, hard shoulder, junction) with hazard lights or no driver?", "medium"),
     _event("pedestrian_on_road", "road", "Pedestrian on carriageway", "Is a person walking on the road or highway outside a crossing?"),
+    _event("road_congestion", "road", "Road congestion",
+           "Is there any congestion on the road (long queues of slow or stopped vehicles)?", "medium"),
     _kpi("congestion_level", "road", "Congestion level", "How congested is the traffic? 0 = free flowing, 10 = standstill.",
          higher_is_better=False, threshold=8, interval=300),
     _kpi("vehicle_count", "road", "Vehicle count", "How many vehicles are visible?", 0, 300, "vehicles", interval=120),
@@ -64,8 +73,9 @@ USE_CASES = [
          higher_is_better=False, threshold=8, interval=300),
     # ---------------------------------------------------------------- park
     _kpi("park_cleanliness", "park", "Park cleanliness",
-         "How clean is the park? Look for litter on paths and grass, overflowing bins and dumped waste. 10 = spotless, 0 = very dirty.",
-         threshold=4, interval=600),
+         "How clean is the park? Look for litter on paths and grass, overflowing bins and dumped waste. 10 = spotless, 1 = very dirty.",
+         1, 10, interval=600),  # rating only: saved in metadata for the KPI dashboard; set an alert threshold to raise events
+    _event("bin_full", "park", "Garbage bin full", "Is any garbage bin full or overflowing?", "medium"),
     _kpi("bin_fill_level", "park", "Bin fill level", "How full are the visible rubbish bins, in percent?", 0, 100, "%",
          higher_is_better=False, threshold=85, interval=600),
     _kpi("visitor_count", "park", "Visitor count", "How many people are visible?", 0, 500, "people", interval=600),

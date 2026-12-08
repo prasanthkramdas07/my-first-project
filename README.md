@@ -102,13 +102,22 @@ Restart with `docker compose up -d` (drop `--profile mock`). The **AI** pill in 
 ## 3. Verticals and use cases
 
 A **vertical** is the kind of place a camera watches. A **use case** is one question Qwen answers about a snapshot.
-The library starts with 6 verticals and 28 use cases (`app/library.py`); everything is editable under **Reports › Use cases**,
+The library starts with 7 verticals and 33 use cases (`app/library.py`); everything is editable under **Reports › Use cases**,
 and you can add verticals (Hospital, Port, School…) at any time.
 
-| Kind | Qwen answers | An event is raised when | Example |
+Each use case is a **prompt**: a question Qwen answers about the camera's field of view.
+
+| Kind (GUI label) | Qwen answers | Saved | Example prompts |
 |---|---|---|---|
-| **event** | `detected` + `confidence` + `reason` | detected and confidence ≥ `min_confidence` | Fire / smoke, Unattended bag, Wrong-way driving |
-| **kpi** | `score` on a scale (`scale_min`–`scale_max`, optional unit) + `reason` | the score passes `alert_threshold` (below it if *higher is better*, above it otherwise). No threshold = measure only | Park cleanliness 0–10 (alert below 4), Queue length in people (alert above 15), Bin fill level % |
+| **Event** | `detected` + `confidence` + `reason` | always in `va-metadata`; an event in `va-events` when detected with confidence ≥ `min_confidence` | Is there anything abnormal in the scene (fire, accident…)? · Is there any congestion on the road? · Is any garbage bin full? · Is anyone acting aggressively? · Has anyone tripped or fallen? |
+| **Rating** (`kpi` in the API) | `score` on a scale (e.g. 1–10, %, people) + `reason` | always in `va-metadata` for the KPI dashboard; an event only if you set `alert_threshold` | How clean is the park? (1–10) · How many people are queuing? · Parking occupancy % |
+
+The **General (any scene)** vertical holds prompts that fit every camera (abnormal scene, aggression, trip / fall);
+they are offered for every camera whatever its vertical. Write your own prompt with **+ Add use case**.
+
+Every snapshot, with or without events, is saved in `va-metadata` with a **detailed scene description** (place and its
+condition, people with clothing colours and what they carry, vehicles with colour/make/plate when readable, objects,
+lighting) plus its embedding, so you can later search for things like "man in a red jacket with a black backpack".
 
 Each use case also has a severity (low / medium / high) and an **interval**: `0` = every snapshot, or e.g. 600 s so
 "park cleanliness" is measured every 10 minutes while fire detection runs on every snapshot.
