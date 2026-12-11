@@ -9,8 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+import hmac
+
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -64,7 +66,50 @@ def health():
         "store": _store_health(),
         "queue": manager.queue_status(),
         "cameras": manager.overview(),
+        "capture": {"mode": settings.CAPTURE_MODE, "agents": manager.agent_list() if manager.remote else []},
     }
+
+
+# ============================================================================ capture agents
+def _check_agent(token: str | None):
+    if settings.AGENT_TOKEN and not hmac.compare_digest(token or "", settings.AGENT_TOKEN):
+        raise HTTPException(401, "Bad or missing X-Agent-Token")
+
+
+@app.get("/api/agent/cameras")
+def agent_cameras(agent_id: str = "", groups: str = "", x_agent_token: str | None = Header(None)):
+    """What a capture agent should run: enabled cameras (optionally only some groups) with their use cases."""
+    _check_agent(x_agent_token)
+    want = {g.strip().lower() for g in groups.split(",") if g.strip()}
+    cams = []
+    for c in db.list_cameras():
+        if not c["enabled"] or (want and (c.get("group_name") or "").lower() not in want):
+            continue
+        cams.append({**c, "use_cases": db.camera_use_cases(c["id"])})
+    return {"capture_mode": settings.CAPTURE_MODE, "cameras": cams if manager.remote else []}
+
+
+class Heartbeat(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=100)
+    host: str | None = None
+    version: str | None = None
+    groups: list[str] = []
+    live_url: str | None = None
+    cameras: dict[str, dict] = {}
+    queue_ok: bool | None = None
+    published: int | None = None
+
+
+@app.post("/api/agent/heartbeat")
+def agent_heartbeat(hb: Heartbeat, x_agent_token: str | None = Header(None)):
+    _check_agent(x_agent_token)
+    manager.agent_heartbeat(hb.model_dump())
+    return {"ok": True}
+
+
+@app.get("/api/agents")
+def list_agents():
+    return manager.agent_list()
 
 
 def _store_health() -> dict:
@@ -156,6 +201,9 @@ def live_view(cam_id: str):
     cam = db.get_camera(cam_id)
     if not cam:
         raise HTTPException(404, "Camera not found")
+    live_url = manager.camera_status(cam_id).get("live_url") if manager.remote else None
+    if live_url:  # the capture agent that runs this camera serves the live view (no second camera connection)
+        return RedirectResponse(live_url, status_code=307)
     if not live.acquire_slot():
         raise HTTPException(429, f"Too many live views open (LIVE_MAX_STREAMS={settings.LIVE_MAX_STREAMS})")
     return StreamingResponse(live.stream(cam, manager.workers.get(cam_id)),
@@ -490,7 +538,7 @@ def delete_use_case(uid: str):
 
 def _latest_snapshot(cam_id: str) -> tuple[bytes, str]:
     url = manager.camera_status(cam_id).get("last_snapshot_url")
-    if not url:
+    if not url or not (settings.snapshots_dir / url.removeprefix("/snapshots/")).is_file():  # agent's newest may still be queued
         rows = meta.search(None, None, size=1, camera_id=cam_id, include_failed=True)
         url = rows[0].get("snapshot_url") if rows else None
     path = settings.snapshots_dir / (url or "").removeprefix("/snapshots/")

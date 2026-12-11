@@ -1,5 +1,6 @@
-"""Owns the running camera workers, the queue publisher, the in-app inference
-consumers and the retention job."""
+"""Owns the camera workers (CAPTURE_MODE=local) or the status reported by capture agents
+(CAPTURE_MODE=remote), the queue publisher, the in-app inference consumers, scene profiling
+and the retention job."""
 import logging
 import shutil
 import threading
@@ -21,6 +22,12 @@ class Manager:
         self.consumers: list = []
         self._stop = threading.Event()
         self._profiled: set[str] = set()
+        self.agents: dict[str, dict] = {}  # agent id -> last heartbeat (CAPTURE_MODE=remote)
+        self._agents_lock = threading.Lock()
+
+    @property
+    def remote(self) -> bool:
+        return settings.CAPTURE_MODE == "remote"
 
     # ---------------------------------------------------------------- lifecycle
     def start(self):
@@ -31,10 +38,14 @@ class Manager:
             self.consumers = mq.make_consumers(processor.process, self.publisher, settings.INFERENCE_WORKERS)
             for c in self.consumers:
                 c.start()
-        for cam in db.list_cameras():
-            if cam["enabled"]:
-                self.start_camera(cam)
+        if self.remote:
+            log.info("CAPTURE_MODE=remote: snapshots come from capture agent containers")
+        else:
+            for cam in db.list_cameras():
+                if cam["enabled"]:
+                    self.start_camera(cam)
         threading.Thread(target=self._retention_loop, daemon=True, name="retention").start()
+        threading.Thread(target=self._profiling_loop, daemon=True, name="profiling").start()
 
     def shutdown(self):
         self._stop.set()
@@ -47,6 +58,8 @@ class Manager:
 
     # ---------------------------------------------------------------- cameras
     def start_camera(self, cam: dict):
+        if self.remote:
+            return  # capture agents pick up enabled cameras (and changes) on their next poll
         self.stop_camera(cam["id"])
         w = CameraWorker(cam, self._on_snapshot)
         self.workers[cam["id"]] = w
@@ -58,31 +71,78 @@ class Manager:
             w.stop()
 
     def camera_status(self, cam_id: str) -> dict:
+        if self.remote:
+            return self._remote_status(cam_id)
         w = self.workers.get(cam_id)
         if not w:
             return {"state": "stopped"}
         return dict(w.status)
 
+    # ---------------------------------------------------------------- capture agents
+    def agent_heartbeat(self, hb: dict):
+        hb["last_seen"] = time.time()
+        with self._agents_lock:
+            self.agents[hb["agent_id"]] = hb
+
+    def agent_list(self) -> list[dict]:
+        now = time.time()
+        with self._agents_lock:
+            items = list(self.agents.values())
+        return [{"agent_id": a["agent_id"], "host": a.get("host"), "groups": a.get("groups") or [],
+                 "online": now - a["last_seen"] < settings.AGENT_STALE_SEC, "last_seen_sec": round(now - a["last_seen"]),
+                 "cameras": len(a.get("cameras") or {}), "queue_ok": a.get("queue_ok"), "live_url": a.get("live_url"),
+                 "published": a.get("published")} for a in sorted(items, key=lambda a: a["agent_id"])]
+
+    def _remote_status(self, cam_id: str) -> dict:
+        now, best = time.time(), None
+        with self._agents_lock:
+            for a in self.agents.values():
+                st = (a.get("cameras") or {}).get(cam_id)
+                if st and now - a["last_seen"] < settings.AGENT_STALE_SEC and (not best or a["last_seen"] > best[1]):
+                    best = ({**st, "agent_id": a["agent_id"]}, a["last_seen"])
+        if best:
+            return best[0]
+        cam = db.get_camera(cam_id)
+        if not cam or not cam["enabled"]:
+            return {"state": "stopped"}
+        online = [a for a in self.agent_list() if a["online"]]
+        why = ("No capture agent is online. Start the capture container." if not online else
+               "No online capture agent has picked up this camera yet (check AGENT_GROUPS).")
+        return {"state": "starting", "last_error": why, "snapshots": 0}
+
     # ---------------------------------------------------------------- pipeline
     def _on_snapshot(self, snap: Snapshot):
-        meta = {k: snap.get(k) for k in ("camera", "timestamp", "rel_path", "video_position_sec", "use_cases")}
-        self.publisher.publish_snapshot(meta, snap["jpeg"])
-        self._maybe_profile(snap)
+        m = {k: snap.get(k) for k in ("camera", "timestamp", "rel_path", "video_position_sec", "use_cases")}
+        self.publisher.publish_snapshot(m, snap["jpeg"])
 
-    def _maybe_profile(self, snap):
-        """After a new camera's first snapshot, let Qwen suggest a vertical and use cases (operator approves)."""
-        cam = snap["camera"]
-        if cam["id"] in self._profiled:
-            return
-        self._profiled.add(cam["id"])
-        if db.camera_use_case_ids(cam["id"]) or db.list_suggestions(cam["id"], status=None):
-            return  # already configured, or suggested before
-        threading.Thread(target=profiling.suggest_safe, args=(cam["id"], snap["jpeg"]), daemon=True,
-                         name=f"profile-{cam['id']}").start()
+    def _profiling_loop(self):
+        """A camera with no use cases gets Qwen's suggestions (vertical + use cases, operator approves) as soon as
+        its first snapshot is stored - whether the web app or a capture agent took it."""
+        while not self._stop.wait(10):
+            try:
+                for cam in db.list_cameras():
+                    if not cam["enabled"] or cam["id"] in self._profiled:
+                        continue
+                    if db.camera_use_case_ids(cam["id"]) or db.list_suggestions(cam["id"], status=None):
+                        self._profiled.add(cam["id"])  # already configured, or suggested before
+                        continue
+                    rows = meta.search(None, None, size=1, camera_id=cam["id"], include_failed=True)
+                    path = settings.snapshots_dir / (rows[0].get("snapshot_path") or "") if rows else None
+                    if not path or not path.is_file():
+                        continue  # no snapshot yet: try again later
+                    self._profiled.add(cam["id"])
+                    threading.Thread(target=profiling.suggest_safe, args=(cam["id"], path.read_bytes()), daemon=True,
+                                     name=f"profile-{cam['id']}").start()
+            except Exception as exc:
+                log.warning("profiling check failed: %s", exc)
 
     def overview(self) -> dict:
         states = [self.camera_status(c["id"])["state"] for c in db.list_cameras()]
+        agents = self.agent_list() if self.remote else []
         return {
+            "capture_mode": settings.CAPTURE_MODE,
+            "agents_total": len(agents),
+            "agents_online": sum(1 for a in agents if a["online"]),
             "cameras_total": len(states),
             "cameras_online": sum(1 for s in states if s == "running"),
             "cameras_error": sum(1 for s in states if s == "error"),

@@ -1,0 +1,18 @@
+# Capture agent: takes the camera snapshots and publishes them to RabbitMQ.
+# Small image for edge boxes / sites near the cameras. Build:
+#   docker build -f Dockerfile.capture -t video-analytics-capture .
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/app/data QUEUE_BACKEND=rabbitmq AGENT_PORT=8090
+RUN apt-get update && apt-get install -y --no-install-recommends libglib2.0-0 curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements-capture.txt .
+RUN pip install --no-cache-dir --default-timeout=120 -r requirements-capture.txt
+
+COPY app ./app
+
+EXPOSE 8090
+HEALTHCHECK --interval=30s --timeout=5s CMD curl -fs http://localhost:8090/health || exit 1
+CMD ["python", "-m", "app.capture_agent"]

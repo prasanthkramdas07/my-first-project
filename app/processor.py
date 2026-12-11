@@ -50,6 +50,7 @@ def process(job: dict) -> list[dict]:
         "snapshot_url": f"/snapshots/{m['rel_path']}" if m.get("rel_path") else None,
         "model": settings.AI_MODEL, "use_cases": [u["id"] for u in use_cases], "status": "none",
     }
+    _save_image(m.get("rel_path"), jpeg)
     results: dict = {}
     t0 = time.time()
     try:
@@ -111,6 +112,22 @@ def process(job: dict) -> list[dict]:
         except Exception as exc:
             log.warning("could not link events to metadata: %s", exc)
     return events
+
+
+def _save_image(rel_path: str | None, jpeg: bytes):
+    """Snapshots from a separate capture agent arrive only in the queue message: keep the image here."""
+    if not rel_path or ".." in rel_path:
+        return
+    path = settings.snapshots_dir / rel_path
+    if path.exists():
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        tmp.write_bytes(jpeg)
+        tmp.replace(path)
+    except OSError as exc:
+        log.warning("could not save snapshot %s: %s", rel_path, exc)
 
 
 def make_event(doc: dict, uc: dict, r: dict) -> dict:

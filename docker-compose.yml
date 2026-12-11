@@ -1,11 +1,16 @@
 # Video Analytics Demo
 #
-#   docker compose up -d                           # app + RabbitMQ + Elasticsearch (uses your AI server from .env)
+#   docker compose up -d                           # app + capture agent + RabbitMQ + Elasticsearch (AI server from .env)
 #   docker compose --profile mock up -d            # + mock Qwen server (no GPU needed)
 #   docker compose --profile kibana up -d          # + Kibana on :5601
 #   docker compose --profile workers up -d --scale worker=3   # + standalone inference workers
 #
 # GUI: http://localhost:8080   RabbitMQ UI: http://localhost:15672   Elasticsearch: http://localhost:9200
+# Capture agent (snapshots + live view): http://localhost:8090/health
+#
+# The app no longer takes snapshots itself (CAPTURE_MODE=remote): the "capture" container does.
+# More agents (e.g. one per site): copy the capture service with another AGENT_ID / AGENT_GROUPS,
+# or run Dockerfile.capture on a machine near the cameras (see README, "Capture agents").
 
 services:
   app:
@@ -15,13 +20,33 @@ services:
     environment:
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-va}:${RABBITMQ_PASS:-va-secret}@rabbitmq:5672/%2F
       ES_URL: http://elasticsearch:9200
+      CAPTURE_MODE: remote            # snapshots come from the capture container below
     ports: ["8080:8080"]
     volumes:
       - ./data:/app/data              # config DB, uploaded videos, snapshots
-    # devices: ["/dev/video0:/dev/video0"]   # uncomment to use a USB webcam
     depends_on:
       rabbitmq: { condition: service_healthy }
       elasticsearch: { condition: service_healthy }
+    restart: unless-stopped
+
+  capture:                            # snapshot capture agent (CPU): cameras -> RabbitMQ
+    build:
+      context: .
+      dockerfile: Dockerfile.capture
+    image: video-analytics-capture:latest
+    env_file: .env
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-va}:${RABBITMQ_PASS:-va-secret}@rabbitmq:5672/%2F
+      CENTRAL_URL: http://app:8080
+      AGENT_ID: ${AGENT_ID:-capture-1}
+      AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL:-http://localhost:8090}   # how browsers reach the live view
+    ports: ["8090:8090"]
+    volumes:
+      - ./data/videos:/app/data/videos:ro   # uploaded video files (cameras of type "Video file")
+    # devices: ["/dev/video0:/dev/video0"]  # uncomment to use a USB webcam (Linux hosts)
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      app: { condition: service_started }
     restart: unless-stopped
 
   worker:
@@ -33,6 +58,8 @@ services:
     environment:
       RABBITMQ_URL: amqp://${RABBITMQ_USER:-va}:${RABBITMQ_PASS:-va-secret}@rabbitmq:5672/%2F
       ES_URL: http://elasticsearch:9200
+    volumes:
+      - ./data:/app/data              # workers save the snapshot images the GUI shows
     depends_on:
       rabbitmq: { condition: service_healthy }
       elasticsearch: { condition: service_healthy }

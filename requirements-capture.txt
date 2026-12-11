@@ -1,0 +1,7 @@
+# Capture agent only (python -m app.capture_agent): no Elasticsearch / AI client needed
+fastapi>=0.110
+uvicorn>=0.27
+opencv-python-headless>=4.9
+numpy>=1.26
+httpx>=0.27
+pika>=1.3

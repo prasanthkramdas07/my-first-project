@@ -92,8 +92,16 @@ async function loadHealth() {
     const s = h.store;
     setPill("#h-store", s.ok, `${s.backend}${s.url ? " " + s.url : ""}\nDocuments: ${s.documents ?? "?"}${s.error ? "\n" + s.error : ""}${s.note ? "\n" + s.note : ""}`,
       s.backend === "memory" ? "Store (memory)" : "Elasticsearch");
+    const cap = h.capture || {};
+    $("#h-capture").hidden = cap.mode !== "remote";
+    if (cap.mode === "remote") {
+      const on = (cap.agents || []).filter((a) => a.online);
+      setPill("#h-capture", on.length > 0, (cap.agents || []).length
+        ? cap.agents.map((a) => `${a.agent_id} (${a.host || "?"}): ${a.online ? "online" : "OFFLINE " + a.last_seen_sec + " s"} · ${a.cameras} cameras${a.groups.length ? " · groups " + a.groups.join(", ") : ""}${a.queue_ok === false ? " · RabbitMQ not connected" : ""}`).join("\n")
+        : "No capture agent has connected. Start the capture container.", `Capture ${on.length}/${(cap.agents || []).length}`);
+    }
   } catch (e) {
-    ["#h-ai", "#h-queue", "#h-store"].forEach((id) => setPill(id, false, "App not reachable"));
+    ["#h-ai", "#h-queue", "#h-store", "#h-capture"].forEach((id) => setPill(id, false, "App not reachable"));
   }
 }
 function setPill(sel, ok, title, text) {
@@ -197,7 +205,7 @@ function renderCamList() {
         ${c.vertical_id ? `<span class="vbadge">${esc(lib.verticals.find((v) => v.id === c.vertical_id)?.name || c.vertical_id)}</span>` : ""}</div>
       <div class="meta" style="margin-bottom:4px">${(c.use_case_ids || []).length ? (c.use_case_ids || []).map((u) => esc(ucName(u))).join(" · ") : '<span style="color:var(--warn)">No use cases yet</span>'}</div>
       <div class="meta">${TYPE_LABEL[c.source_type]} · every ${fmtNum(c.interval_sec)}s · ${esc(src)}<br>
-        ${esc(st.state || "stopped")} · ${fmtNum(st.snapshots || 0)} snapshots · last ${ago(st.last_snapshot_at)}${st.resolution ? " · " + esc(st.resolution) : ""}</div>
+        ${esc(st.state || "stopped")} · ${fmtNum(st.snapshots || 0)} snapshots · last ${ago(st.last_snapshot_at)}${st.resolution ? " · " + esc(st.resolution) : ""}${st.agent_id ? " · via " + esc(st.agent_id) : ""}</div>
       ${st.last_error ? `<div class="err">${esc(st.last_error)}</div>` : ""}
       <div class="actions">
         ${c.pending_suggestions ? `<button class="btn small sug-btn" data-act="suggest">✦ Review ${c.pending_suggestions} AI suggestion${c.pending_suggestions > 1 ? "s" : ""}</button>` : ""}

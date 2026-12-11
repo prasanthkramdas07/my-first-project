@@ -51,10 +51,14 @@ class Snapshot(dict):
 
 
 class CameraWorker(threading.Thread):
-    def __init__(self, cam: dict, on_snapshot: Callable[[Snapshot], None]):
+    def __init__(self, cam: dict, on_snapshot: Callable[[Snapshot], None],
+                 use_cases_fn: Callable[[str], list[dict]] | None = None, save_to_disk: bool = True):
         super().__init__(daemon=True, name=f"cam-{cam['id']}")
         self.cam = cam
         self.on_snapshot = on_snapshot
+        # the web app reads use cases from its DB; a capture agent gets them from the central API
+        self.use_cases_fn = use_cases_fn or db.camera_use_cases
+        self.save_to_disk = save_to_disk  # a capture agent leaves saving to the inference side
         self._stop_event = threading.Event()
         self._uc_last: dict[str, float] = {}  # use case id -> monotonic time it was last asked
         # live view: while someone watches, live sources keep their newest decoded frame here
@@ -165,9 +169,10 @@ class CameraWorker(threading.Thread):
 
         now = datetime.now(timezone.utc)
         day_dir = settings.snapshots_dir / self.cam["id"] / now.strftime("%Y%m%d")
-        day_dir.mkdir(parents=True, exist_ok=True)
         path = day_dir / f"{now.strftime('%H%M%S_%f')}.jpg"
-        path.write_bytes(jpeg)
+        if self.save_to_disk:
+            day_dir.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(jpeg)
         rel = path.relative_to(settings.snapshots_dir).as_posix()
 
         self.status["snapshots"] += 1
@@ -181,7 +186,7 @@ class CameraWorker(threading.Thread):
     def _due_use_cases(self) -> list[dict]:
         """The camera's use cases whose interval has passed (interval 0 = every snapshot)."""
         try:
-            ucs = db.camera_use_cases(self.cam["id"])
+            ucs = self.use_cases_fn(self.cam["id"])
         except Exception as exc:
             log.warning("could not load use cases: %s", exc)
             return []

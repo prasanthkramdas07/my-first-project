@@ -68,6 +68,20 @@ class Settings:
     MAP_ZOOM = int(os.getenv("MAP_ZOOM", "11"))
 
     # Timezone used when the GUI does not send one ("today", "last week" in Ask AI)
+    # ---------------------------------------------------------------- snapshot capture
+    # local  = the web app runs the camera workers itself (single process, no Docker needed)
+    # remote = separate capture agent container(s) take the snapshots (python -m app.capture_agent)
+    CAPTURE_MODE = os.getenv("CAPTURE_MODE", "local").lower()
+    AGENT_TOKEN = os.getenv("AGENT_TOKEN", "")            # shared secret between app and capture agents (optional)
+    AGENT_STALE_SEC = int(os.getenv("AGENT_STALE_SEC", "30"))  # agent counted offline after this
+    # capture agent only
+    CENTRAL_URL = os.getenv("CENTRAL_URL", "http://localhost:8080").rstrip("/")
+    AGENT_ID = os.getenv("AGENT_ID", "") or os.getenv("HOSTNAME", "") or "capture-1"
+    AGENT_GROUPS = [g.strip() for g in os.getenv("AGENT_GROUPS", "").split(",") if g.strip()]  # empty = all cameras
+    AGENT_PORT = int(os.getenv("AGENT_PORT", "8090"))
+    AGENT_PUBLIC_URL = os.getenv("AGENT_PUBLIC_URL", "").rstrip("/")  # where browsers reach this agent's live view
+    AGENT_POLL_SEC = float(os.getenv("AGENT_POLL_SEC", "5"))
+
     # live view (MJPEG in the browser)
     LIVE_FPS = int(os.getenv("LIVE_FPS", "8"))
     LIVE_MAX_WIDTH = int(os.getenv("LIVE_MAX_WIDTH", "960"))

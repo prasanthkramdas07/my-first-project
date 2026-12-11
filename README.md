@@ -100,6 +100,51 @@ Restart with `docker compose up -d` (drop `--profile mock`). The **AI** pill in 
 
 > If you change the embedding model later, its vector size may change. Use new `ES_METADATA_INDEX` / `ES_EVENTS_INDEX` names, or delete the old indices.
 
+## Capture agents (snapshot service)
+
+Snapshot taking runs as its **own service and container**, the **capture agent** (`python -m app.capture_agent`,
+image `Dockerfile.capture`). The web app keeps the GUI, API, camera configuration and inference; with
+`CAPTURE_MODE=remote` (the Docker Compose default) it takes no snapshots itself.
+
+```
+GUI / API (app) ──camera config──▶ capture agent ──JPEG + use cases──▶ RabbitMQ ──▶ inference ──▶ Elasticsearch
+       ▲            (every 5 s)          │  │
+       └────────── status heartbeat ─────┘  └── live view :8090/live/<camera>.mjpg
+```
+
+* The agent asks the app every `AGENT_POLL_SEC` which cameras to run (enabled cameras, optionally only `AGENT_GROUPS`),
+  runs one CPU thread per camera and publishes every snapshot to RabbitMQ. Add, edit, start or stop cameras in the GUI
+  as before; the agent follows within a few seconds. Changing use cases needs no capture restart.
+* It reports status back, so the camera list shows running / error / snapshot counts and **via capture-1**.
+  The **Capture 1/1** pill at the top shows which agents are online.
+* Live video comes from the agent that runs the camera (the app redirects the browser to `AGENT_PUBLIC_URL`),
+  so an RTSP camera has one connection only. Leave `AGENT_PUBLIC_URL` empty if browsers can't reach the agent;
+  the app then opens the stream itself.
+* The agent needs only the app's API and RabbitMQ: no database, Elasticsearch or AI server. The inference side
+  saves the snapshot images from the queue messages.
+* If the app is down the agent keeps capturing; if an agent goes away its cameras show
+  "No capture agent is online" after `AGENT_STALE_SEC` (30 s).
+
+**More agents, e.g. one per site:** run the capture image on a machine near the cameras.
+
+```bash
+docker build -f Dockerfile.capture -t video-analytics-capture .
+docker run -d --name capture-site-a --restart unless-stopped -p 8090:8090 \
+  -e CENTRAL_URL=http://<app-server>:8080 \
+  -e RABBITMQ_URL=amqp://va:va-secret@<app-server>:5672/%2F \
+  -e AGENT_ID=site-a -e AGENT_GROUPS="Parks" -e AGENT_TOKEN=change-me \
+  -e AGENT_PUBLIC_URL=http://<this-machine>:8090 \
+  video-analytics-capture
+```
+
+Give each agent different `AGENT_GROUPS` (camera groups from the camera form) so a camera is captured once.
+Set the same `AGENT_TOKEN` on the app. Video-file cameras need the file on the agent too (`-v /path/videos:/app/data/videos:ro`).
+
+| Agent endpoint | |
+|---|---|
+| `GET :8090/health` | Agent status, central app / RabbitMQ connection, cameras |
+| `GET :8090/live/<camera id>.mjpg` | Live view of a camera this agent runs |
+
 ## 3. Verticals and use cases
 
 A **vertical** is the kind of place a camera watches. A **use case** is one question Qwen answers about a snapshot.
@@ -134,7 +179,7 @@ reused by other cameras. **✦ Suggest with AI** in the camera form asks again a
 | Step | Component | Notes |
 |---|---|---|
 | Add camera | GUI → `POST /api/cameras` | Saved in `data/app.db` with vertical and use cases. Location is set by clicking the map, and pins can be dragged. |
-| Capture | `app/capture.py` | One CPU thread per camera. **Files** are played in real time (one frame per interval, looping). **Live streams** are read continuously so the frame is never stale. Broken streams reconnect with back-off. Each snapshot carries the use cases due at that moment. |
+| Capture | `app/capture.py` in the **capture agent** container (`app/capture_agent.py`) | One CPU thread per camera. **Files** are played in real time (one frame per interval, looping). **Live streams** are read continuously so the frame is never stale. Broken streams reconnect with back-off. Each snapshot carries the use cases due at that moment. |
 | Queue | `app/mq.py` | Snapshot → durable queue `video.snapshots`, capped at `QUEUE_SIZE` with **drop-head** (newest frames win); stale frames expire after `SNAPSHOT_TTL_SEC`. |
 | Analyse | `app/inference.py` | Qwen3-VL gets the image, a JSON-schema prompt with the scene fields and one line per use case, plus optional camera instructions. Answers are parsed, clamped to the scale, and `<think>` blocks / code fences are handled. |
 | Store | `app/processor.py`, `app/store.py` | Every snapshot → `va-metadata` (with vector). Each fired rule → `va-events`, linked both ways (`metadata_id` / `event_ids`). |
@@ -233,6 +278,8 @@ Tests: `pip install pytest && pytest -q`
 | GET/POST | `/api/cameras` | List / add cameras |
 | PATCH/DELETE | `/api/cameras/{id}` | Edit / delete |
 | POST | `/api/cameras/{id}/start`, `/stop` | Control capture |
+| GET | `/api/agent/cameras`, POST `/api/agent/heartbeat` | Used by capture agents (header `X-Agent-Token` when `AGENT_TOKEN` is set) |
+| GET | `/api/agents` | Capture agents and whether they are online |
 | GET | `/api/cameras/{id}/live.mjpg` | Live MJPEG stream (use as `<img src>`). RTSP / HTTP / webcam cameras that are running share the capture connection, so the camera sees no extra session |
 | POST | `/api/uploads` | Upload a video file |
 | GET/POST | `/api/verticals`, PATCH/DELETE `/api/verticals/{id}` | Verticals |
@@ -265,6 +312,7 @@ app/
   mq.py           RabbitMQ publisher/consumers (or local queue)
   library.py      starting verticals and use cases
   profiling.py    Qwen scene profiling → suggestions → accept
+  capture_agent.py  capture agent service (separate container): cameras -> RabbitMQ, live view, heartbeat
   processor.py    snapshot → Qwen3-VL → va-metadata → rules → va-events
   assistant.py    Ask AI: question → Qwen query plan → validated query → answer + charts
   nlq.py          query-plan format, validation, keyword fallback
